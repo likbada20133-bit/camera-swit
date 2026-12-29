@@ -3,8 +3,8 @@
 #include <malloc.h>
 #include <switch.h>
 
-// Билинейная интерполяция для плавного растягивания картинки без грубых квадратов
 static inline u8 sample_bilinear(const u8* src, u32 w, u32 h, float u, float v) {
+    if (!src || w == 0 || h == 0) return 0;
     if (u < 0.0f) u = 0.0f;
     if (v < 0.0f) v = 0.0f;
     if (u > (float)(w - 1)) u = (float)(w - 1);
@@ -28,38 +28,43 @@ static inline u8 sample_bilinear(const u8* src, u32 w, u32 h, float u, float v) 
     return (u8)(top + (bot - top) * dy);
 }
 
-static void start_ir_mode(IrsIrCameraHandle irhandle, IrsImageTransferProcessorFormat fmt) {
+static Result start_ir_mode(IrsIrCameraHandle irhandle, IrsImageTransferProcessorFormat fmt) {
     IrsImageTransferProcessorConfig config;
+    memset(&config, 0, sizeof(config));
     irsGetDefaultImageTransferProcessorConfig(&config);
     config.format = fmt;
-    irsRunImageTransferProcessor(irhandle, &config, 0x1000);
+    return irsRunImageTransferProcessor(irhandle, &config, 0x1000);
 }
 
 int main(int argc, char* argv[])
 {
-    Result rc = 0;
     const size_t bufsize = 320 * 240;
     u8* imgbuf = (u8*)memalign(0x1000, bufsize);
-    if (imgbuf) memset(imgbuf, 0, bufsize);
+    if (!imgbuf) return 0;
+    memset(imgbuf, 0, bufsize);
 
     PadState pad;
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&pad);
 
-    irsInitialize();
+    Result rc_irs = irsInitialize();
 
     IrsIrCameraHandle irhandle = {0};
-    IrsImageTransferProcessorState state = {0};
+    IrsImageTransferProcessorState state;
+    memset(&state, 0, sizeof(state));
 
-    // Режимы: 0 = 160x120 (быстрый ~24+ FPS), 1 = 80x60 (максимальный FPS), 2 = 320x240 (чёткий)
-    int mode = 0;
+    int mode = 0; // 0: 160x120, 1: 80x60, 2: 320x240
     u32 cam_w = 160;
     u32 cam_h = 120;
     bool ir_started = false;
 
     NWindow* win = nwindowGetDefault();
     Framebuffer fb;
-    framebufferCreate(&fb, win, 1280, 720, PIXEL_FORMAT_RGBA_8888, 2);
+    if (R_FAILED(framebufferCreate(&fb, win, 1280, 720, PIXEL_FORMAT_RGBA_8888, 2))) {
+        if (R_SUCCEEDED(rc_irs)) irsExit();
+        free(imgbuf);
+        return 0;
+    }
     framebufferMakeLinear(&fb);
 
     while (appletMainLoop())
@@ -70,47 +75,52 @@ int main(int argc, char* argv[])
         if (kDown & HidNpadButton_Plus)
             break;
 
-        // Поиск правого Joy-Con, если ещё не подключён
-        if (!ir_started) {
+        if (R_SUCCEEDED(rc_irs) && !ir_started) {
             for (int i = 0; i < 8; i++) {
                 HidNpadIdType id = (HidNpadIdType)(HidNpadIdType_No1 + i);
-                rc = irsGetIrCameraHandle(&irhandle, id);
-                if (R_SUCCEEDED(rc)) {
-                    start_ir_mode(irhandle, IrsImageTransferProcessorFormat_160x120);
-                    ir_started = true;
-                    break;
+                if (R_SUCCEEDED(irsGetIrCameraHandle(&irhandle, id))) {
+                    if (R_SUCCEEDED(start_ir_mode(irhandle, IrsImageTransferProcessorFormat_160x120))) {
+                        ir_started = true;
+                        break;
+                    }
                 }
             }
         }
 
-        // Переключение режимов по кнопке A
         if (ir_started && (kDown & HidNpadButton_A)) {
             irsStopImageProcessor(irhandle);
+            ir_started = false;
             mode = (mode + 1) % 3;
+            IrsImageTransferProcessorFormat fmt = IrsImageTransferProcessorFormat_160x120;
             if (mode == 0) {
                 cam_w = 160; cam_h = 120;
-                start_ir_mode(irhandle, IrsImageTransferProcessorFormat_160x120);
+                fmt = IrsImageTransferProcessorFormat_160x120;
             } else if (mode == 1) {
                 cam_w = 80; cam_h = 60;
-                start_ir_mode(irhandle, IrsImageTransferProcessorFormat_80x60);
+                fmt = IrsImageTransferProcessorFormat_80x60;
             } else {
                 cam_w = 320; cam_h = 240;
-                start_ir_mode(irhandle, IrsImageTransferProcessorFormat_320x240);
+                fmt = IrsImageTransferProcessorFormat_320x240;
             }
-            if (imgbuf) memset(imgbuf, 0, bufsize);
+            memset(imgbuf, 0, bufsize);
+            if (R_SUCCEEDED(start_ir_mode(irhandle, fmt))) {
+                ir_started = true;
+            }
         }
 
-        if (ir_started && imgbuf) {
-            irsGetImageTransferProcessorState(irhandle, imgbuf, bufsize, &state);
+        bool has_frame = false;
+        if (ir_started) {
+            if (R_SUCCEEDED(irsGetImageTransferProcessorState(irhandle, imgbuf, bufsize, &state))) {
+                has_frame = true;
+            }
         }
 
         u32 stride = 0;
         u32* framebuf = (u32*)framebufferBegin(&fb, &stride);
-        if (framebuf) {
+        if (framebuf && stride >= 1280 * 4) {
             memset(framebuf, 0, stride * 720);
 
-            if (ir_started && imgbuf) {
-                // Вывод в формате 4:3 на всю высоту экрана (960x720 по центру, отступ 160px слева)
+            if (has_frame) {
                 const u32 out_w = 960;
                 const u32 out_h = 720;
                 const u32 offset_x = (1280 - out_w) / 2;
@@ -126,14 +136,18 @@ int main(int argc, char* argv[])
                 }
             }
             framebufferEnd(&fb);
+        } else if (framebuf) {
+            framebufferEnd(&fb);
         }
     }
 
     if (ir_started) {
         irsStopImageProcessor(irhandle);
     }
-    irsExit();
+    if (R_SUCCEEDED(rc_irs)) {
+        irsExit();
+    }
     framebufferClose(&fb);
-    if (imgbuf) free(imgbuf);
+    free(imgbuf);
     return 0;
 }
