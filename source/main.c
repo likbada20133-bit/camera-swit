@@ -3,43 +3,59 @@
 #include <malloc.h>
 #include <switch.h>
 
+// Билинейная интерполяция для плавного растягивания картинки без грубых квадратов
+static inline u8 sample_bilinear(const u8* src, u32 w, u32 h, float u, float v) {
+    if (u < 0.0f) u = 0.0f;
+    if (v < 0.0f) v = 0.0f;
+    if (u > (float)(w - 1)) u = (float)(w - 1);
+    if (v > (float)(h - 1)) v = (float)(h - 1);
+
+    u32 x0 = (u32)u;
+    u32 y0 = (u32)v;
+    u32 x1 = (x0 + 1 < w) ? (x0 + 1) : x0;
+    u32 y1 = (y0 + 1 < h) ? (y0 + 1) : y0;
+
+    float dx = u - (float)x0;
+    float dy = v - (float)y0;
+
+    float c00 = (float)src[y0 * w + x0];
+    float c10 = (float)src[y0 * w + x1];
+    float c01 = (float)src[y1 * w + x0];
+    float c11 = (float)src[y1 * w + x1];
+
+    float top = c00 + (c10 - c00) * dx;
+    float bot = c01 + (c11 - c01) * dx;
+    return (u8)(top + (bot - top) * dy);
+}
+
+static void start_ir_mode(IrsIrCameraHandle irhandle, IrsImageTransferProcessorFormat fmt) {
+    IrsImageTransferProcessorConfig config;
+    irsGetDefaultImageTransferProcessorConfig(&config);
+    config.format = fmt;
+    irsRunImageTransferProcessor(irhandle, &config, 0x1000);
+}
+
 int main(int argc, char* argv[])
 {
     Result rc = 0;
-    u32 width = 320, height = 240;
-    size_t bufsize = width * height;
-    u8 *imgbuf = (u8*)memalign(0x1000, bufsize);
-
-    consoleInit(NULL);
+    const size_t bufsize = 320 * 240;
+    u8* imgbuf = (u8*)memalign(0x1000, bufsize);
+    if (imgbuf) memset(imgbuf, 0, bufsize);
 
     PadState pad;
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&pad);
 
-    HidIrSensorHandle irhandle = {0};
-    HidIrSensorImageTransferProcessorConfig config = {0};
-    HidIrSensorImageTransferProcessorState state = {0};
+    irsInitialize();
 
-    // Ищем первый доступный контроллер с ИК-камерой (правый Joy-Con)
-    HidNpadIdType id = HidNpadIdType_No1;
-    for (int i = 0; i < 8; i++) {
-        rc = irsensorGetIrCameraHandle(&irhandle, (HidNpadIdType)(HidNpadIdType_No1 + i));
-        if (R_SUCCEEDED(rc)) {
-            id = (HidNpadIdType)(HidNpadIdType_No1 + i);
-            break;
-        }
-    }
+    IrsIrCameraHandle irhandle = {0};
+    IrsImageTransferProcessorState state = {0};
 
-    if (R_SUCCEEDED(rc)) {
-        irsensorGetImageTransferProcessorDefaultConfig(&config);
-        // Устанавливаем разрешение 320x240 и включаем ИК-подсветку
-        config.format = HidIrSensorImageTransferProcessorFormat_320x240;
-        config.ir_leds = HidIrSensorIrLedId_All;
-        rc = irsensorRunImageTransferProcessor(irhandle, &config, 0x1000);
-    }
-
-    // Отключаем текстовую консоль, чтобы рисовать напрямую в буфер экрана
-    consoleExit(NULL);
+    // Режимы: 0 = 160x120 (быстрый ~24+ FPS), 1 = 80x60 (максимальный FPS), 2 = 320x240 (чёткий)
+    int mode = 0;
+    u32 cam_w = 160;
+    u32 cam_h = 120;
+    bool ir_started = false;
 
     NWindow* win = nwindowGetDefault();
     Framebuffer fb;
@@ -50,31 +66,62 @@ int main(int argc, char* argv[])
     {
         padUpdate(&pad);
         u64 kDown = padGetButtonsDown(&pad);
+
         if (kDown & HidNpadButton_Plus)
             break;
 
-        if (R_SUCCEEDED(rc) && imgbuf) {
-            irsensorGetImageTransferProcessorState(irhandle, imgbuf, bufsize, &state);
+        // Поиск правого Joy-Con, если ещё не подключён
+        if (!ir_started) {
+            for (int i = 0; i < 8; i++) {
+                HidNpadIdType id = (HidNpadIdType)(HidNpadIdType_No1 + i);
+                rc = irsGetIrCameraHandle(&irhandle, id);
+                if (R_SUCCEEDED(rc)) {
+                    start_ir_mode(irhandle, IrsImageTransferProcessorFormat_160x120);
+                    ir_started = true;
+                    break;
+                }
+            }
         }
 
-        u32 stride;
+        // Переключение режимов по кнопке A
+        if (ir_started && (kDown & HidNpadButton_A)) {
+            irsStopImageTransferProcessor(irhandle);
+            mode = (mode + 1) % 3;
+            if (mode == 0) {
+                cam_w = 160; cam_h = 120;
+                start_ir_mode(irhandle, IrsImageTransferProcessorFormat_160x120);
+            } else if (mode == 1) {
+                cam_w = 80; cam_h = 60;
+                start_ir_mode(irhandle, IrsImageTransferProcessorFormat_80x60);
+            } else {
+                cam_w = 320; cam_h = 240;
+                start_ir_mode(irhandle, IrsImageTransferProcessorFormat_320x240);
+            }
+            if (imgbuf) memset(imgbuf, 0, bufsize);
+        }
+
+        if (ir_started && imgbuf) {
+            irsGetImageTransferProcessorState(irhandle, imgbuf, bufsize, &state);
+        }
+
+        u32 stride = 0;
         u32* framebuf = (u32*)framebufferBegin(&fb, &stride);
         if (framebuf) {
             memset(framebuf, 0, stride * 720);
 
-            if (R_SUCCEEDED(rc) && imgbuf) {
-                // Выводим картинку 320x240 с увеличением в 3 раза (960x720) по центру экрана
-                u32 offsetX = (1280 - width * 3) / 2;
-                for (u32 y = 0; y < height; y++) {
-                    for (u32 x = 0; x < width; x++) {
-                        u8 gray = imgbuf[y * width + x];
-                        u32 color = RGBA8_MAXALPHA(gray, gray, gray);
-                        for (u32 dy = 0; dy < 3; dy++) {
-                            u32* row = (u32*)((u8*)framebuf + (y * 3 + dy) * stride);
-                            for (u32 dx = 0; dx < 3; dx++) {
-                                row[offsetX + x * 3 + dx] = color;
-                            }
-                        }
+            if (ir_started && imgbuf) {
+                // Вывод в формате 4:3 на всю высоту экрана (960x720 по центру, отступ 160px слева)
+                const u32 out_w = 960;
+                const u32 out_h = 720;
+                const u32 offset_x = (1280 - out_w) / 2;
+
+                for (u32 y = 0; y < out_h; y++) {
+                    u32* row = (u32*)((u8*)framebuf + y * stride);
+                    float v = ((float)y / (float)(out_h - 1)) * (float)(cam_h - 1);
+                    for (u32 x = 0; x < out_w; x++) {
+                        float u = ((float)x / (float)(out_w - 1)) * (float)(cam_w - 1);
+                        u8 gray = sample_bilinear(imgbuf, cam_w, cam_h, u, v);
+                        row[offset_x + x] = RGBA8_MAXALPHA(gray, gray, gray);
                     }
                 }
             }
@@ -82,10 +129,11 @@ int main(int argc, char* argv[])
         }
     }
 
-    if (R_SUCCEEDED(rc)) {
-        irsensorStopImageTransferProcessor(irhandle);
+    if (ir_started) {
+        irsStopImageTransferProcessor(irhandle);
     }
+    irsExit();
     framebufferClose(&fb);
-    free(imgbuf);
+    if (imgbuf) free(imgbuf);
     return 0;
 }
