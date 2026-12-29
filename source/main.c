@@ -100,6 +100,10 @@ int main(int argc, char* argv[])
 
     float cur_x = SCREEN_W / 2.0f;
     float cur_y = SCREEN_H / 2.0f;
+    float filtered_x = SCREEN_W / 2.0f;
+    float filtered_y = SCREEN_H / 2.0f;
+    bool has_filtered = false;
+
     float raw_norm_x = 0.5f;
     float raw_norm_y = 0.5f;
     bool hand_detected = false;
@@ -215,8 +219,18 @@ int main(int argc, char* argv[])
                     raw_norm_y = (float)sum_y / ((float)sum_w * (float)(cam_h - 1));
 
                     if (is_new_frame) {
-                        float new_x = (1.0f - raw_norm_x) * (float)(SCREEN_W - 1);
-                        float new_y = raw_norm_y * (float)(SCREEN_H - 1);
+                        float raw_screen_x = (1.0f - raw_norm_x) * (float)(SCREEN_W - 1);
+                        float raw_screen_y = raw_norm_y * (float)(SCREEN_H - 1);
+
+                        // Более отзывчивое сглаживание (55% старое + 45% новое)
+                        if (!has_filtered) {
+                            filtered_x = raw_screen_x;
+                            filtered_y = raw_screen_y;
+                            has_filtered = true;
+                        } else {
+                            filtered_x = filtered_x * 0.55f + raw_screen_x * 0.45f;
+                            filtered_y = filtered_y * 0.55f + raw_screen_y * 0.45f;
+                        }
 
                         if (path_count >= MAX_POINTS) {
                             int drop = MAX_POINTS / 2;
@@ -234,26 +248,29 @@ int main(int argc, char* argv[])
                         if (path_count == 0) {
                             path[0].x = cur_x;
                             path[0].y = cur_y;
-                            path[1].x = new_x;
-                            path[1].y = new_y;
+                            path[1].x = filtered_x;
+                            path[1].y = filtered_y;
                             path_count = 2;
                             seg_idx = 0;
                             seg_t = 0.0f;
                         } else {
-                            float dx = new_x - path[path_count - 1].x;
-                            float dy = new_y - path[path_count - 1].y;
-                            if (dx * dx + dy * dy > 4.0f) {
-                                path[path_count].x = new_x;
-                                path[path_count].y = new_y;
+                            // Сбалансированная мёртвая зона 14 пикселей (14*14 = 196)
+                            float dx = filtered_x - path[path_count - 1].x;
+                            float dy = filtered_y - path[path_count - 1].y;
+                            if (dx * dx + dy * dy > 196.0f) {
+                                path[path_count].x = filtered_x;
+                                path[path_count].y = filtered_y;
                                 path_count++;
                             }
                         }
                     }
                 } else {
                     hand_detected = false;
+                    has_filtered = false;
                 }
             } else {
                 hand_detected = false;
+                has_filtered = false;
             }
         }
 
@@ -270,11 +287,12 @@ int main(int argc, char* argv[])
             float seg_dy = p2.y - p1.y;
             float dist = fast_sqrt(seg_dx * seg_dx + seg_dy * seg_dy);
 
-            float step = (dist > 1.0f) ? (7.0f / dist) : 1.0f;
-            if (step > 0.35f) step = 0.35f;
+            // Повышенная скорость крестика: 18 пикселей за кадр, минимальный шаг 0.60
+            float step = (dist > 1.0f) ? (18.0f / dist) : 1.0f;
+            if (step > 0.60f) step = 0.60f;
 
             int backlog = (path_count - 1) - seg_idx;
-            if (backlog > 4) step *= 1.5f;
+            if (backlog > 3) step *= 2.0f;
 
             seg_t += step;
             while (seg_t >= 1.0f && seg_idx < path_count - 1) {
