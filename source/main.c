@@ -13,6 +13,48 @@ static Result start_ir_mode(IrsIrCameraHandle irhandle, IrsImageTransferProcesso
     return irsRunImageTransferProcessor(irhandle, &config, tmem_size);
 }
 
+static void clear_canvas(u32* canvas) {
+    u32 white = RGBA8_MAXALPHA(255, 255, 255);
+    for (u32 i = 0; i < SCREEN_W * SCREEN_H; i++) {
+        canvas[i] = white;
+    }
+}
+
+static void draw_brush(u32* canvas, int cx, int cy, int radius, u32 color) {
+    for (int dy = -radius; dy <= radius; dy++) {
+        int py = cy + dy;
+        if (py < 0 || py >= SCREEN_H) continue;
+        for (int dx = -radius; dx <= radius; dx++) {
+            if (dx * dx + dy * dy > radius * radius) continue;
+            int px = cx + dx;
+            if (px < 0 || px >= SCREEN_W) continue;
+            canvas[py * SCREEN_W + px] = color;
+        }
+    }
+}
+
+static void draw_line(u32* canvas, int x0, int y0, int x1, int y1, int radius, u32 color) {
+    int dx = abs(x1 - x0);
+    int sx = (x0 < x1) ? 1 : -1;
+    int dy = -abs(y1 - y0);
+    int sy = (y0 < y1) ? 1 : -1;
+    int err = dx + dy;
+
+    while (1) {
+        draw_brush(canvas, x0, y0, radius, color);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) {
+            err += dy;
+            x0 += sx;
+        }
+        if (e2 <= dx) {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
 static void draw_crosshair(u32* framebuf, u32 stride, int cx, int cy, u32 color) {
     const int size = 18;
     const int thick = 2;
@@ -48,8 +90,14 @@ int main(int argc, char* argv[])
     const size_t frame_buf_size = 320 * 240;
 
     u8* imgbuf = (u8*)aligned_alloc(0x1000, tmem_size);
-    if (!imgbuf) return 0;
+    u32* canvas = (u32*)malloc(SCREEN_W * SCREEN_H * sizeof(u32));
+    if (!imgbuf || !canvas) {
+        if (imgbuf) free(imgbuf);
+        if (canvas) free(canvas);
+        return 0;
+    }
     memset(imgbuf, 0, tmem_size);
+    clear_canvas(canvas);
 
     PadState pad;
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
@@ -67,7 +115,7 @@ int main(int argc, char* argv[])
     bool ir_started = false;
     u64 last_sampling_num = 0;
 
-    // Координаты крестика, его скорость и целевая точка (пружинно-инерционная модель)
+    // Неизменённые параметры твоей любимой плавности и чувствительности
     float cur_x = SCREEN_W / 2.0f;
     float cur_y = SCREEN_H / 2.0f;
     float vel_x = 0.0f;
@@ -82,17 +130,23 @@ int main(int argc, char* argv[])
     float raw_norm_y = 0.5f;
     bool hand_detected = false;
 
+    // Состояние режима рисования (переключается кнопкой A)
+    bool draw_mode = false;
+    int prev_draw_x = -1;
+    int prev_draw_y = -1;
+
     NWindow* win = nwindowGetDefault();
     Framebuffer fb;
     if (R_FAILED(framebufferCreate(&fb, win, SCREEN_W, SCREEN_H, PIXEL_FORMAT_RGBA_8888, 2))) {
         if (R_SUCCEEDED(rc_irs)) irsExit();
         free(imgbuf);
+        free(canvas);
         return 0;
     }
     framebufferMakeLinear(&fb);
 
-    const u32 white_color  = RGBA8_MAXALPHA(255, 255, 255);
     const u32 border_color = RGBA8_MAXALPHA(50, 50, 50);
+    const u32 ink_color    = RGBA8_MAXALPHA(20, 20, 20);
 
     while (appletMainLoop())
     {
@@ -101,6 +155,20 @@ int main(int argc, char* argv[])
 
         if (kDown & HidNpadButton_Plus)
             break;
+
+        // Кнопка A — включить / выключить режим рисования линии за крестиком
+        if (kDown & HidNpadButton_A) {
+            draw_mode = !draw_mode;
+            prev_draw_x = -1;
+            prev_draw_y = -1;
+        }
+
+        // Кнопка Y — очистить весь белый лист
+        if (kDown & HidNpadButton_Y) {
+            clear_canvas(canvas);
+            prev_draw_x = -1;
+            prev_draw_y = -1;
+        }
 
         if (R_SUCCEEDED(rc_irs) && !ir_started) {
             for (int i = 0; i < 8; i++) {
@@ -196,7 +264,6 @@ int main(int argc, char* argv[])
                         float raw_screen_x = (1.0f - raw_norm_x) * (float)(SCREEN_W - 1);
                         float raw_screen_y = raw_norm_y * (float)(SCREEN_H - 1);
 
-                        // Твоя проверенная чувствительность (55% старое + 45% новое)
                         if (!has_filtered) {
                             filtered_x = raw_screen_x;
                             filtered_y = raw_screen_y;
@@ -206,7 +273,6 @@ int main(int argc, char* argv[])
                             filtered_y = filtered_y * 0.55f + raw_screen_y * 0.45f;
                         }
 
-                        // Мёртвая зона 14 пикселей (14*14 = 196): обновляем цель только при реальном движении
                         float dx = filtered_x - target_x;
                         float dy = filtered_y - target_y;
                         if (dx * dx + dy * dy > 196.0f) {
@@ -222,10 +288,9 @@ int main(int argc, char* argv[])
             }
         }
 
-        // Непрерывная пружинно-инерционная физика на полных 60 FPS (критическое демпфирование)
-        // Никаких рывков «старт-стоп» и никакого вылета дальше руки
-        const float stiffness = 0.08f; // Мягкость резинки
-        const float damping   = 0.56f; // Торможение, чтобы крестик чётко вставал в цели
+        // Твоя проверенная пружинно-инерционная физика на полных 60 FPS
+        const float stiffness = 0.08f;
+        const float damping   = 0.56f;
 
         float ax = (target_x - cur_x) * stiffness;
         float ay = (target_y - cur_y) * stiffness;
@@ -236,17 +301,34 @@ int main(int argc, char* argv[])
         cur_x += vel_x;
         cur_y += vel_y;
 
+        int draw_x = (int)(cur_x + 0.5f);
+        int draw_y = (int)(cur_y + 0.5f);
+
+        // Если включён режим рисования (кнопкой A) — оставляем сплошную линию за крестиком
+        if (draw_mode) {
+            if (prev_draw_x >= 0 && prev_draw_y >= 0) {
+                draw_line(canvas, prev_draw_x, prev_draw_y, draw_x, draw_y, 3, ink_color);
+            } else {
+                draw_brush(canvas, draw_x, draw_y, 3, ink_color);
+            }
+            prev_draw_x = draw_x;
+            prev_draw_y = draw_y;
+        } else {
+            prev_draw_x = -1;
+            prev_draw_y = -1;
+        }
+
         // Отрисовка
         u32 stride = 0;
         u32* framebuf = (u32*)framebufferBegin(&fb, &stride);
         if (framebuf) {
+            // 1. Выводим белый холст с рисунком
             for (u32 y = 0; y < SCREEN_H; y++) {
-                u32* row = (u32*)((u8*)framebuf + y * stride);
-                for (u32 x = 0; x < SCREEN_W; x++) {
-                    row[x] = white_color;
-                }
+                u32* dst_row = (u32*)((u8*)framebuf + y * stride);
+                memcpy(dst_row, canvas + y * SCREEN_W, SCREEN_W * sizeof(u32));
             }
 
+            // 2. Мини-окно камеры в правом верхнем углу
             const u32 pip_w = 240;
             const u32 pip_h = 180;
             const u32 pip_x = SCREEN_W - pip_w - 20;
@@ -293,11 +375,15 @@ int main(int argc, char* argv[])
                 }
             }
 
-            int draw_x = (int)(cur_x + 0.5f);
-            int draw_y = (int)(cur_y + 0.5f);
-            u32 cross_color = hand_detected
-                ? RGBA8_MAXALPHA(0, 175, 60)
-                : RGBA8_MAXALPHA(160, 160, 160);
+            // 3. Крестик-прицел: красный в режиме рисования, зелёный при наведении, серый без руки
+            u32 cross_color;
+            if (draw_mode) {
+                cross_color = RGBA8_MAXALPHA(230, 40, 40);
+            } else if (hand_detected) {
+                cross_color = RGBA8_MAXALPHA(0, 175, 60);
+            } else {
+                cross_color = RGBA8_MAXALPHA(160, 160, 160);
+            }
             draw_crosshair(framebuf, stride, draw_x, draw_y, cross_color);
 
             framebufferEnd(&fb);
@@ -312,5 +398,6 @@ int main(int argc, char* argv[])
     }
     framebufferClose(&fb);
     free(imgbuf);
+    free(canvas);
     return 0;
 }
