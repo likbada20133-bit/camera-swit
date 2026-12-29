@@ -1,14 +1,5 @@
 #include <string.h>
 #include <stdlib.h>
-static float fast_sqrt(float x) {
-    if (x <= 0.0f) return 0.0f;
-    float r = x;
-    for (int i = 0; i < 8; i++) {
-        r = 0.5f * (r + x / r);
-    }
-    return r;
-}
-
 #include <switch.h>
 
 #define SCREEN_W 1280
@@ -20,6 +11,15 @@ typedef struct {
     float y;
 } Point2D;
 
+static float fast_sqrt(float x) {
+    if (x <= 0.0f) return 0.0f;
+    float r = x;
+    for (int i = 0; i < 8; i++) {
+        r = 0.5f * (r + x / r);
+    }
+    return r;
+}
+
 static Result start_ir_mode(IrsIrCameraHandle irhandle, IrsImageTransferProcessorFormat fmt, size_t tmem_size) {
     IrsImageTransferProcessorConfig config;
     memset(&config, 0, sizeof(config));
@@ -28,7 +28,6 @@ static Result start_ir_mode(IrsIrCameraHandle irhandle, IrsImageTransferProcesso
     return irsRunImageTransferProcessor(irhandle, &config, tmem_size);
 }
 
-// Формула гибкой дуги (сплайн Катмулла-Рома) через 4 точки P0, P1, P2, P3
 static float catmull_rom_1d(float p0, float p1, float p2, float p3, float t) {
     float t2 = t * t;
     float t3 = t2 * t;
@@ -94,11 +93,10 @@ int main(int argc, char* argv[])
     bool ir_started = false;
     u64 last_sampling_num = 0;
 
-    // Буфер очереди точек траектории для плавного скругления
     Point2D path[MAX_POINTS];
     int path_count = 0;
-    int seg_idx = 0;       // Текущий отрезок пути (между seg_idx и seg_idx + 1)
-    float seg_t = 0.0f;    // Прогресс внутри текущего отрезка (от 0.0 до 1.0)
+    int seg_idx = 0;
+    float seg_t = 0.0f;
 
     float cur_x = SCREEN_W / 2.0f;
     float cur_y = SCREEN_H / 2.0f;
@@ -216,12 +214,10 @@ int main(int argc, char* argv[])
                     raw_norm_x = (float)sum_x / ((float)sum_w * (float)(cam_w - 1));
                     raw_norm_y = (float)sum_y / ((float)sum_w * (float)(cam_h - 1));
 
-                    // Записываем точку в очередь пути только при приходе свежего кадра с камеры
                     if (is_new_frame) {
                         float new_x = (1.0f - raw_norm_x) * (float)(SCREEN_W - 1);
                         float new_y = raw_norm_y * (float)(SCREEN_H - 1);
 
-                        // Если очередь переполнена — сдвигаем старые пройденные точки
                         if (path_count >= MAX_POINTS) {
                             int drop = MAX_POINTS / 2;
                             if (seg_idx >= drop) {
@@ -235,7 +231,6 @@ int main(int argc, char* argv[])
                             }
                         }
 
-                        // Игнорируем микро-дрожание меньше 2 пикселей
                         if (path_count == 0) {
                             path[0].x = cur_x;
                             path[0].y = cur_y;
@@ -262,28 +257,22 @@ int main(int argc, char* argv[])
             }
         }
 
-        // Плавный и размеренный проезд крестика по дуге на полных 60 FPS экрана
         if (path_count >= 2 && seg_idx < path_count - 1) {
             int i0 = (seg_idx > 0) ? (seg_idx - 1) : 0;
             int i1 = seg_idx;
             int i2 = seg_idx + 1;
             int i3 = (seg_idx + 2 < path_count) ? (seg_idx + 2) : (path_count - 1);
 
-            Point2D p0 = path[i0];
             Point2D p1 = path[i1];
             Point2D p2 = path[i2];
-            Point2D p3 = path[i3];
 
-            // Вычисляем длину текущего сегмента, чтобы скорость была равномерной и плавной
             float seg_dx = p2.x - p1.x;
             float seg_dy = p2.y - p1.y;
-            float dist = sqrtf(seg_dx * seg_dx + seg_dy * seg_dy);
+            float dist = fast_sqrt(seg_dx * seg_dx + seg_dy * seg_dy);
 
-            // Скорость движения ~7 пикселей за кадр (при 60 FPS это ровный плавный ход)
             float step = (dist > 1.0f) ? (7.0f / dist) : 1.0f;
-            if (step > 0.35f) step = 0.35f; // Минимум 3 плавных шага на каждый отрезок
+            if (step > 0.35f) step = 0.35f;
 
-            // Если в очереди накопилось много точек — чуть ускоряемся, чтобы не отставать слишком сильно
             int backlog = (path_count - 1) - seg_idx;
             if (backlog > 4) step *= 1.5f;
 
@@ -308,7 +297,6 @@ int main(int argc, char* argv[])
             }
         }
 
-        // Отрисовка
         u32 stride = 0;
         u32* framebuf = (u32*)framebufferBegin(&fb, &stride);
         if (framebuf) {
