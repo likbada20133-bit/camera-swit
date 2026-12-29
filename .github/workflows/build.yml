@@ -15,11 +15,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Copy official IR example and Build NRO
+      - name: Prepare Makefile and Build NRO
         run: |
-          mkdir -p source
           cp /opt/devkitpro/examples/switch/hid/irsensor/Makefile .
-          cp /opt/devkitpro/examples/switch/hid/irsensor/source/main.c source/main.c
           make
 
       - name: Upload NRO artifact
