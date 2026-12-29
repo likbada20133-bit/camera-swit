@@ -85,7 +85,7 @@ int main(int argc, char* argv[])
 
         // Переключение режимов по кнопке A
         if (ir_started && (kDown & HidNpadButton_A)) {
-            irsStopImageTransferProcessor(irhandle);
+            irsStopImageProcessor(irhandle);
             mode = (mode + 1) % 3;
             if (mode == 0) {
                 cam_w = 160; cam_h = 120;
@@ -130,7 +130,7 @@ int main(int argc, char* argv[])
     }
 
     if (ir_started) {
-        irsStopImageTransferProcessor(irhandle);
+        irsStopImageProcessor(irhandle);
     }
     irsExit();
     framebufferClose(&fb);
