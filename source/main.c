@@ -4,21 +4,6 @@
 
 #define SCREEN_W 1280
 #define SCREEN_H 720
-#define MAX_POINTS 256
-
-typedef struct {
-    float x;
-    float y;
-} Point2D;
-
-static float fast_sqrt(float x) {
-    if (x <= 0.0f) return 0.0f;
-    float r = x;
-    for (int i = 0; i < 8; i++) {
-        r = 0.5f * (r + x / r);
-    }
-    return r;
-}
 
 static Result start_ir_mode(IrsIrCameraHandle irhandle, IrsImageTransferProcessorFormat fmt, size_t tmem_size) {
     IrsImageTransferProcessorConfig config;
@@ -26,17 +11,6 @@ static Result start_ir_mode(IrsIrCameraHandle irhandle, IrsImageTransferProcesso
     irsGetDefaultImageTransferProcessorConfig(&config);
     config.format = fmt;
     return irsRunImageTransferProcessor(irhandle, &config, tmem_size);
-}
-
-static float catmull_rom_1d(float p0, float p1, float p2, float p3, float t) {
-    float t2 = t * t;
-    float t3 = t2 * t;
-    return 0.5f * (
-        (2.0f * p1) +
-        (-p0 + p2) * t +
-        (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2 +
-        (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3
-    );
 }
 
 static void draw_crosshair(u32* framebuf, u32 stride, int cx, int cy, u32 color) {
@@ -93,13 +67,13 @@ int main(int argc, char* argv[])
     bool ir_started = false;
     u64 last_sampling_num = 0;
 
-    Point2D path[MAX_POINTS];
-    int path_count = 0;
-    int seg_idx = 0;
-    float seg_t = 0.0f;
-
+    // Координаты крестика, его скорость и целевая точка (пружинно-инерционная модель)
     float cur_x = SCREEN_W / 2.0f;
     float cur_y = SCREEN_H / 2.0f;
+    float vel_x = 0.0f;
+    float vel_y = 0.0f;
+    float target_x = SCREEN_W / 2.0f;
+    float target_y = SCREEN_H / 2.0f;
     float filtered_x = SCREEN_W / 2.0f;
     float filtered_y = SCREEN_H / 2.0f;
     bool has_filtered = false;
@@ -222,7 +196,7 @@ int main(int argc, char* argv[])
                         float raw_screen_x = (1.0f - raw_norm_x) * (float)(SCREEN_W - 1);
                         float raw_screen_y = raw_norm_y * (float)(SCREEN_H - 1);
 
-                        // Отзывчивая чувствительность (55% старое + 45% новое)
+                        // Твоя проверенная чувствительность (55% старое + 45% новое)
                         if (!has_filtered) {
                             filtered_x = raw_screen_x;
                             filtered_y = raw_screen_y;
@@ -232,89 +206,37 @@ int main(int argc, char* argv[])
                             filtered_y = filtered_y * 0.55f + raw_screen_y * 0.45f;
                         }
 
-                        if (path_count >= MAX_POINTS) {
-                            int drop = MAX_POINTS / 2;
-                            if (seg_idx >= drop) {
-                                memmove(path, path + drop, (path_count - drop) * sizeof(Point2D));
-                                path_count -= drop;
-                                seg_idx -= drop;
-                            } else {
-                                path_count = 0;
-                                seg_idx = 0;
-                                seg_t = 0.0f;
-                            }
-                        }
-
-                        if (path_count == 0) {
-                            path[0].x = cur_x;
-                            path[0].y = cur_y;
-                            path[1].x = filtered_x;
-                            path[1].y = filtered_y;
-                            path_count = 2;
-                            seg_idx = 0;
-                            seg_t = 0.0f;
-                        } else {
-                            // Сбалансированная мёртвая зона 14 пикселей (14*14 = 196)
-                            float dx = filtered_x - path[path_count - 1].x;
-                            float dy = filtered_y - path[path_count - 1].y;
-                            if (dx * dx + dy * dy > 196.0f) {
-                                path[path_count].x = filtered_x;
-                                path[path_count].y = filtered_y;
-                                path_count++;
-                            }
+                        // Мёртвая зона 14 пикселей (14*14 = 196): обновляем цель только при реальном движении
+                        float dx = filtered_x - target_x;
+                        float dy = filtered_y - target_y;
+                        if (dx * dx + dy * dy > 196.0f) {
+                            target_x = filtered_x;
+                            target_y = filtered_y;
                         }
                     }
                 } else {
                     hand_detected = false;
-                    has_filtered = false;
                 }
             } else {
                 hand_detected = false;
-                has_filtered = false;
             }
         }
 
-        if (path_count >= 2 && seg_idx < path_count - 1) {
-            int i0 = (seg_idx > 0) ? (seg_idx - 1) : 0;
-            int i1 = seg_idx;
-            int i2 = seg_idx + 1;
-            int i3 = (seg_idx + 2 < path_count) ? (seg_idx + 2) : (path_count - 1);
+        // Непрерывная пружинно-инерционная физика на полных 60 FPS (критическое демпфирование)
+        // Никаких рывков «старт-стоп» и никакого вылета дальше руки
+        const float stiffness = 0.08f; // Мягкость резинки
+        const float damping   = 0.56f; // Торможение, чтобы крестик чётко вставал в цели
 
-            Point2D p1 = path[i1];
-            Point2D p2 = path[i2];
+        float ax = (target_x - cur_x) * stiffness;
+        float ay = (target_y - cur_y) * stiffness;
 
-            float seg_dx = p2.x - p1.x;
-            float seg_dy = p2.y - p1.y;
-            float dist = fast_sqrt(seg_dx * seg_dx + seg_dy * seg_dy);
+        vel_x = (vel_x + ax) * damping;
+        vel_y = (vel_y + ay) * damping;
 
-            // Возвращена бархатная плавная скорость: 7 пикселей за кадр, шаг не больше 0.35
-            float step = (dist > 1.0f) ? (7.0f / dist) : 1.0f;
-            if (step > 0.35f) step = 0.35f;
+        cur_x += vel_x;
+        cur_y += vel_y;
 
-            int backlog = (path_count - 1) - seg_idx;
-            if (backlog > 4) step *= 1.5f;
-
-            seg_t += step;
-            while (seg_t >= 1.0f && seg_idx < path_count - 1) {
-                seg_t -= 1.0f;
-                seg_idx++;
-            }
-
-            if (seg_idx >= path_count - 1) {
-                cur_x = path[path_count - 1].x;
-                cur_y = path[path_count - 1].y;
-                seg_t = 0.0f;
-            } else {
-                i0 = (seg_idx > 0) ? (seg_idx - 1) : 0;
-                i1 = seg_idx;
-                i2 = seg_idx + 1;
-                i3 = (seg_idx + 2 < path_count) ? (seg_idx + 2) : (path_count - 1);
-
-                cur_x = catmull_rom_1d(path[i0].x, path[i1].x, path[i2].x, path[i3].x, seg_t);
-                cur_y = catmull_rom_1d(path[i0].y, path[i1].y, path[i2].y, path[i3].y, seg_t);
-            }
-        }
-
+        // Отрисовка
         u32 stride = 0;
         u32* framebuf = (u32*)framebufferBegin(&fb, &stride);
         if (framebuf) {
