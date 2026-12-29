@@ -222,7 +222,7 @@ int main(int argc, char* argv[])
                         float raw_screen_x = (1.0f - raw_norm_x) * (float)(SCREEN_W - 1);
                         float raw_screen_y = raw_norm_y * (float)(SCREEN_H - 1);
 
-                        // Более отзывчивое сглаживание (55% старое + 45% новое)
+                        // Отзывчивая чувствительность (55% старое + 45% новое)
                         if (!has_filtered) {
                             filtered_x = raw_screen_x;
                             filtered_y = raw_screen_y;
@@ -287,12 +287,12 @@ int main(int argc, char* argv[])
             float seg_dy = p2.y - p1.y;
             float dist = fast_sqrt(seg_dx * seg_dx + seg_dy * seg_dy);
 
-            // Повышенная скорость крестика: 18 пикселей за кадр, минимальный шаг 0.60
-            float step = (dist > 1.0f) ? (18.0f / dist) : 1.0f;
-            if (step > 0.60f) step = 0.60f;
+            // Возвращена бархатная плавная скорость: 7 пикселей за кадр, шаг не больше 0.35
+            float step = (dist > 1.0f) ? (7.0f / dist) : 1.0f;
+            if (step > 0.35f) step = 0.35f;
 
             int backlog = (path_count - 1) - seg_idx;
-            if (backlog > 3) step *= 2.0f;
+            if (backlog > 4) step *= 1.5f;
 
             seg_t += step;
             while (seg_t >= 1.0f && seg_idx < path_count - 1) {
