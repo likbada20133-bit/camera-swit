@@ -1,0 +1,27 @@
+name: Build IR Camera NRO
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare Makefile and Build NRO
+        run: |
+          cp /opt/devkitpro/examples/switch/hid/irsensor/Makefile .
+          make
+
+      - name: Upload NRO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: camera-swit-nro
+          path: "*.nro"
