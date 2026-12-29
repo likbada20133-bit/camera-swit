@@ -115,7 +115,6 @@ int main(int argc, char* argv[])
     bool ir_started = false;
     u64 last_sampling_num = 0;
 
-    // Неизменённые параметры твоей любимой плавности и чувствительности
     float cur_x = SCREEN_W / 2.0f;
     float cur_y = SCREEN_H / 2.0f;
     float vel_x = 0.0f;
@@ -130,7 +129,6 @@ int main(int argc, char* argv[])
     float raw_norm_y = 0.5f;
     bool hand_detected = false;
 
-    // Состояние режима рисования (переключается кнопкой A)
     bool draw_mode = false;
     int prev_draw_x = -1;
     int prev_draw_y = -1;
@@ -156,14 +154,12 @@ int main(int argc, char* argv[])
         if (kDown & HidNpadButton_Plus)
             break;
 
-        // Кнопка A — включить / выключить режим рисования линии за крестиком
         if (kDown & HidNpadButton_A) {
             draw_mode = !draw_mode;
             prev_draw_x = -1;
             prev_draw_y = -1;
         }
 
-        // Кнопка Y — очистить весь белый лист
         if (kDown & HidNpadButton_Y) {
             clear_canvas(canvas);
             prev_draw_x = -1;
@@ -210,13 +206,20 @@ int main(int argc, char* argv[])
             }
         }
 
+        bool fist_detected = false;
+
         if (has_frame) {
             u8 max_val = 0;
             u32 peak_x = 0, peak_y = 0;
+            u32 total_bright = 0;
+            u32 total_pixels = cam_w * cam_h;
 
             for (u32 y = 0; y < cam_h; y++) {
                 const u8* row = imgbuf + y * cam_w;
                 for (u32 x = 0; x < cam_w; x++) {
+                    if (row[x] > 165) {
+                        total_bright++;
+                    }
                     if (row[x] > max_val) {
                         max_val = row[x];
                         peak_x = x;
@@ -225,7 +228,15 @@ int main(int argc, char* argv[])
                 }
             }
 
-            if (max_val > 155) {
+            // Проверка на сжатый кулак: большое белое пятно (> 35% всего кадра)
+            if (total_bright > (total_pixels * 35) / 100) {
+                fist_detected = true;
+                hand_detected = false;
+                clear_canvas(canvas);
+                draw_mode = false;
+                prev_draw_x = -1;
+                prev_draw_y = -1;
+            } else if (max_val > 155) {
                 u8 threshold = (max_val > 35) ? (max_val - 35) : 135;
                 int search_r = fast_mode ? 18 : 36;
 
@@ -288,7 +299,6 @@ int main(int argc, char* argv[])
             }
         }
 
-        // Твоя проверенная пружинно-инерционная физика на полных 60 FPS
         const float stiffness = 0.08f;
         const float damping   = 0.56f;
 
@@ -304,8 +314,7 @@ int main(int argc, char* argv[])
         int draw_x = (int)(cur_x + 0.5f);
         int draw_y = (int)(cur_y + 0.5f);
 
-        // Если включён режим рисования (кнопкой A) — оставляем сплошную линию за крестиком
-        if (draw_mode) {
+        if (draw_mode && !fist_detected) {
             if (prev_draw_x >= 0 && prev_draw_y >= 0) {
                 draw_line(canvas, prev_draw_x, prev_draw_y, draw_x, draw_y, 3, ink_color);
             } else {
@@ -318,17 +327,14 @@ int main(int argc, char* argv[])
             prev_draw_y = -1;
         }
 
-        // Отрисовка
         u32 stride = 0;
         u32* framebuf = (u32*)framebufferBegin(&fb, &stride);
         if (framebuf) {
-            // 1. Выводим белый холст с рисунком
             for (u32 y = 0; y < SCREEN_H; y++) {
                 u32* dst_row = (u32*)((u8*)framebuf + y * stride);
                 memcpy(dst_row, canvas + y * SCREEN_W, SCREEN_W * sizeof(u32));
             }
 
-            // 2. Мини-окно камеры в правом верхнем углу
             const u32 pip_w = 240;
             const u32 pip_h = 180;
             const u32 pip_x = SCREEN_W - pip_w - 20;
@@ -375,7 +381,6 @@ int main(int argc, char* argv[])
                 }
             }
 
-            // 3. Крестик-прицел: красный в режиме рисования, зелёный при наведении, серый без руки
             u32 cross_color;
             if (draw_mode) {
                 cross_color = RGBA8_MAXALPHA(230, 40, 40);
