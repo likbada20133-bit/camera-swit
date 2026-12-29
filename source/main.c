@@ -1,6 +1,14 @@
 #include <string.h>
 #include <stdlib.h>
-#include <math.h>
+static float fast_sqrt(float x) {
+    if (x <= 0.0f) return 0.0f;
+    float r = x;
+    for (int i = 0; i < 8; i++) {
+        r = 0.5f * (r + x / r);
+    }
+    return r;
+}
+
 #include <switch.h>
 
 #define SCREEN_W 1280
