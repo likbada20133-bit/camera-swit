@@ -1,47 +1,23 @@
 #include <string.h>
-#include <stdio.h>
-#include <malloc.h>
+#include <stdlib.h>
 #include <switch.h>
 
-static inline u8 sample_bilinear(const u8* src, u32 w, u32 h, float u, float v) {
-    if (!src || w == 0 || h == 0) return 0;
-    if (u < 0.0f) u = 0.0f;
-    if (v < 0.0f) v = 0.0f;
-    if (u > (float)(w - 1)) u = (float)(w - 1);
-    if (v > (float)(h - 1)) v = (float)(h - 1);
-
-    u32 x0 = (u32)u;
-    u32 y0 = (u32)v;
-    u32 x1 = (x0 + 1 < w) ? (x0 + 1) : x0;
-    u32 y1 = (y0 + 1 < h) ? (y0 + 1) : y0;
-
-    float dx = u - (float)x0;
-    float dy = v - (float)y0;
-
-    float c00 = (float)src[y0 * w + x0];
-    float c10 = (float)src[y0 * w + x1];
-    float c01 = (float)src[y1 * w + x0];
-    float c11 = (float)src[y1 * w + x1];
-
-    float top = c00 + (c10 - c00) * dx;
-    float bot = c01 + (c11 - c01) * dx;
-    return (u8)(top + (bot - top) * dy);
-}
-
-static Result start_ir_mode(IrsIrCameraHandle irhandle, IrsImageTransferProcessorFormat fmt) {
+static Result start_ir_mode(IrsIrCameraHandle irhandle, IrsImageTransferProcessorFormat fmt, size_t tmem_size) {
     IrsImageTransferProcessorConfig config;
     memset(&config, 0, sizeof(config));
     irsGetDefaultImageTransferProcessorConfig(&config);
     config.format = fmt;
-    return irsRunImageTransferProcessor(irhandle, &config, 0x1000);
+    return irsRunImageTransferProcessor(irhandle, &config, tmem_size);
 }
 
 int main(int argc, char* argv[])
 {
-    const size_t bufsize = 320 * 240;
-    u8* imgbuf = (u8*)memalign(0x1000, bufsize);
+    const size_t tmem_size = 0x13000;
+    const size_t frame_buf_size = 320 * 240;
+
+    u8* imgbuf = (u8*)aligned_alloc(0x1000, tmem_size);
     if (!imgbuf) return 0;
-    memset(imgbuf, 0, bufsize);
+    memset(imgbuf, 0, tmem_size);
 
     PadState pad;
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
@@ -53,9 +29,11 @@ int main(int argc, char* argv[])
     IrsImageTransferProcessorState state;
     memset(&state, 0, sizeof(state));
 
-    int mode = 0; // 0: 160x120, 1: 80x60, 2: 320x240
+    // 0: 160x120 (x6 -> 960x720), 1: 80x60 (x12 -> 960x720), 2: 320x240 (x3 -> 960x720)
+    int mode = 0;
     u32 cam_w = 160;
     u32 cam_h = 120;
+    u32 scale = 6;
     bool ir_started = false;
 
     NWindow* win = nwindowGetDefault();
@@ -79,7 +57,7 @@ int main(int argc, char* argv[])
             for (int i = 0; i < 8; i++) {
                 HidNpadIdType id = (HidNpadIdType)(HidNpadIdType_No1 + i);
                 if (R_SUCCEEDED(irsGetIrCameraHandle(&irhandle, id))) {
-                    if (R_SUCCEEDED(start_ir_mode(irhandle, IrsImageTransferProcessorFormat_160x120))) {
+                    if (R_SUCCEEDED(start_ir_mode(irhandle, IrsImageTransferProcessorFormat_160x120, tmem_size))) {
                         ir_started = true;
                         break;
                     }
@@ -91,52 +69,56 @@ int main(int argc, char* argv[])
             irsStopImageProcessor(irhandle);
             ir_started = false;
             mode = (mode + 1) % 3;
+
             IrsImageTransferProcessorFormat fmt = IrsImageTransferProcessorFormat_160x120;
             if (mode == 0) {
-                cam_w = 160; cam_h = 120;
+                cam_w = 160; cam_h = 120; scale = 6;
                 fmt = IrsImageTransferProcessorFormat_160x120;
             } else if (mode == 1) {
-                cam_w = 80; cam_h = 60;
+                cam_w = 80; cam_h = 60; scale = 12;
                 fmt = IrsImageTransferProcessorFormat_80x60;
             } else {
-                cam_w = 320; cam_h = 240;
+                cam_w = 320; cam_h = 240; scale = 3;
                 fmt = IrsImageTransferProcessorFormat_320x240;
             }
-            memset(imgbuf, 0, bufsize);
-            if (R_SUCCEEDED(start_ir_mode(irhandle, fmt))) {
+
+            memset(imgbuf, 0, tmem_size);
+            if (R_SUCCEEDED(start_ir_mode(irhandle, fmt, tmem_size))) {
                 ir_started = true;
             }
         }
 
         bool has_frame = false;
         if (ir_started) {
-            if (R_SUCCEEDED(irsGetImageTransferProcessorState(irhandle, imgbuf, bufsize, &state))) {
+            if (R_SUCCEEDED(irsGetImageTransferProcessorState(irhandle, imgbuf, frame_buf_size, &state))) {
                 has_frame = true;
             }
         }
 
         u32 stride = 0;
         u32* framebuf = (u32*)framebufferBegin(&fb, &stride);
-        if (framebuf && stride >= 1280 * 4) {
+        if (framebuf) {
             memset(framebuf, 0, stride * 720);
 
             if (has_frame) {
-                const u32 out_w = 960;
-                const u32 out_h = 720;
-                const u32 offset_x = (1280 - out_w) / 2;
+                const u32 offset_x = (1280 - 960) / 2;
+                for (u32 y = 0; y < cam_h; y++) {
+                    const u8* src_row = imgbuf + y * cam_w;
+                    for (u32 x = 0; x < cam_w; x++) {
+                        u8 gray = src_row[x];
+                        u32 color = RGBA8_MAXALPHA(gray, gray, gray);
+                        u32 dst_x = offset_x + x * scale;
+                        u32 dst_y = y * scale;
 
-                for (u32 y = 0; y < out_h; y++) {
-                    u32* row = (u32*)((u8*)framebuf + y * stride);
-                    float v = ((float)y / (float)(out_h - 1)) * (float)(cam_h - 1);
-                    for (u32 x = 0; x < out_w; x++) {
-                        float u = ((float)x / (float)(out_w - 1)) * (float)(cam_w - 1);
-                        u8 gray = sample_bilinear(imgbuf, cam_w, cam_h, u, v);
-                        row[offset_x + x] = RGBA8_MAXALPHA(gray, gray, gray);
+                        for (u32 dy = 0; dy < scale && (dst_y + dy) < 720; dy++) {
+                            u32* dst_row = (u32*)((u8*)framebuf + (dst_y + dy) * stride) + dst_x;
+                            for (u32 dx = 0; dx < scale && (dst_x + dx) < 1280; dx++) {
+                                dst_row[dx] = color;
+                            }
+                        }
                     }
                 }
             }
-            framebufferEnd(&fb);
-        } else if (framebuf) {
             framebufferEnd(&fb);
         }
     }
