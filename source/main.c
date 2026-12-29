@@ -2,12 +2,44 @@
 #include <stdlib.h>
 #include <switch.h>
 
+#define SCREEN_W 1280
+#define SCREEN_H 720
+
 static Result start_ir_mode(IrsIrCameraHandle irhandle, IrsImageTransferProcessorFormat fmt, size_t tmem_size) {
     IrsImageTransferProcessorConfig config;
     memset(&config, 0, sizeof(config));
     irsGetDefaultImageTransferProcessorConfig(&config);
     config.format = fmt;
     return irsRunImageTransferProcessor(irhandle, &config, tmem_size);
+}
+
+static void draw_crosshair(u32* framebuf, u32 stride, int cx, int cy, u32 color) {
+    const int size = 18;
+    const int thick = 2;
+
+    for (int dy = -thick; dy <= thick; dy++) {
+        int py = cy + dy;
+        if (py < 0 || py >= SCREEN_H) continue;
+        u32* row = (u32*)((u8*)framebuf + py * stride);
+        for (int dx = -size; dx <= size; dx++) {
+            int px = cx + dx;
+            if (px >= 0 && px < SCREEN_W) {
+                row[px] = color;
+            }
+        }
+    }
+
+    for (int dy = -size; dy <= size; dy++) {
+        int py = cy + dy;
+        if (py < 0 || py >= SCREEN_H) continue;
+        u32* row = (u32*)((u8*)framebuf + py * stride);
+        for (int dx = -thick; dx <= thick; dx++) {
+            int px = cx + dx;
+            if (px >= 0 && px < SCREEN_W) {
+                row[px] = color;
+            }
+        }
+    }
 }
 
 int main(int argc, char* argv[])
@@ -23,41 +55,34 @@ int main(int argc, char* argv[])
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&pad);
 
-    // Инициализируем вибромоторы для всех возможных слотов контроллеров
-    HidVibrationDeviceHandle vibration_devices[8][2];
-    memset(vibration_devices, 0, sizeof(vibration_devices));
-    for (int i = 0; i < 8; i++) {
-        HidNpadIdType id = (HidNpadIdType)(HidNpadIdType_No1 + i);
-        hidInitializeVibrationDevices(vibration_devices[i], 2, id, HidNpadStyleTag_NpadJoyDual | HidNpadStyleTag_NpadJoyRight);
-    }
-
-    HidVibrationValue vib_stop = {0};
-    HidVibrationValue vib_active = {0};
-    vib_active.freq_low  = 160.0f;
-    vib_active.freq_high = 320.0f;
-
     Result rc_irs = irsInitialize();
 
     IrsIrCameraHandle irhandle = {0};
     IrsImageTransferProcessorState state;
     memset(&state, 0, sizeof(state));
 
-    int active_slot = -1;
-    int mode = 0; // 0: 160x120 (x6 -> 960x720), 1: 80x60 (x12 -> 960x720), 2: 320x240 (x3 -> 960x720)
-    u32 cam_w = 160;
-    u32 cam_h = 120;
-    u32 scale = 6;
+    bool fast_mode = true;
+    u32 cam_w = 80;
+    u32 cam_h = 60;
     bool ir_started = false;
-    bool vib_enabled = true;
+
+    float smooth_x = SCREEN_W / 2.0f;
+    float smooth_y = SCREEN_H / 2.0f;
+    float raw_norm_x = 0.5f;
+    float raw_norm_y = 0.5f;
+    bool hand_detected = false;
 
     NWindow* win = nwindowGetDefault();
     Framebuffer fb;
-    if (R_FAILED(framebufferCreate(&fb, win, 1280, 720, PIXEL_FORMAT_RGBA_8888, 2))) {
+    if (R_FAILED(framebufferCreate(&fb, win, SCREEN_W, SCREEN_H, PIXEL_FORMAT_RGBA_8888, 2))) {
         if (R_SUCCEEDED(rc_irs)) irsExit();
         free(imgbuf);
         return 0;
     }
     framebufferMakeLinear(&fb);
+
+    const u32 white_color  = RGBA8_MAXALPHA(255, 255, 255);
+    const u32 border_color = RGBA8_MAXALPHA(50, 50, 50);
 
     while (appletMainLoop())
     {
@@ -67,131 +92,168 @@ int main(int argc, char* argv[])
         if (kDown & HidNpadButton_Plus)
             break;
 
-        // Включение/выключение вибрации кнопкой B
-        if (kDown & HidNpadButton_B) {
-            vib_enabled = !vib_enabled;
-            if (!vib_enabled && active_slot >= 0) {
-                HidVibrationValue stop_pair[2] = {vib_stop, vib_stop};
-                hidSendVibrationValues(vibration_devices[active_slot], stop_pair, 2);
-            }
-        }
-
         if (R_SUCCEEDED(rc_irs) && !ir_started) {
             for (int i = 0; i < 8; i++) {
                 HidNpadIdType id = (HidNpadIdType)(HidNpadIdType_No1 + i);
                 if (R_SUCCEEDED(irsGetIrCameraHandle(&irhandle, id))) {
-                    if (R_SUCCEEDED(start_ir_mode(irhandle, IrsImageTransferProcessorFormat_160x120, tmem_size))) {
+                    if (R_SUCCEEDED(start_ir_mode(irhandle, IrsImageTransferProcessorFormat_80x60, tmem_size))) {
                         ir_started = true;
-                        active_slot = i;
                         break;
                     }
                 }
             }
         }
 
-        if (ir_started && (kDown & HidNpadButton_A)) {
+        if (ir_started && (kDown & HidNpadButton_X)) {
             irsStopImageProcessor(irhandle);
             ir_started = false;
-            mode = (mode + 1) % 3;
-
-            IrsImageTransferProcessorFormat fmt = IrsImageTransferProcessorFormat_160x120;
-            if (mode == 0) {
-                cam_w = 160; cam_h = 120; scale = 6;
-                fmt = IrsImageTransferProcessorFormat_160x120;
-            } else if (mode == 1) {
-                cam_w = 80; cam_h = 60; scale = 12;
-                fmt = IrsImageTransferProcessorFormat_80x60;
-            } else {
-                cam_w = 320; cam_h = 240; scale = 3;
-                fmt = IrsImageTransferProcessorFormat_320x240;
-            }
-
+            fast_mode = !fast_mode;
+            cam_w = fast_mode ? 80 : 160;
+            cam_h = fast_mode ? 60 : 120;
             memset(imgbuf, 0, tmem_size);
+            IrsImageTransferProcessorFormat fmt = fast_mode
+                ? IrsImageTransferProcessorFormat_80x60
+                : IrsImageTransferProcessorFormat_160x120;
             if (R_SUCCEEDED(start_ir_mode(irhandle, fmt, tmem_size))) {
                 ir_started = true;
             }
         }
 
-        bool has_frame = false;
+
+                bool has_frame = false;
         if (ir_started) {
             if (R_SUCCEEDED(irsGetImageTransferProcessorState(irhandle, imgbuf, frame_buf_size, &state))) {
                 has_frame = true;
             }
         }
 
-        // Расчёт приближения объекта по средней яркости центральной зоны кадра
-        bool object_near = false;
-        if (has_frame && active_slot >= 0) {
-            u64 sum = 0;
-            u32 count = 0;
-            u32 x_start = cam_w / 4;
-            u32 x_end   = (cam_w * 3) / 4;
-            u32 y_start = cam_h / 4;
-            u32 y_end   = (cam_h * 3) / 4;
+        hand_detected = false;
+        if (has_frame) {
+            u8 max_val = 0;
+            u32 peak_x = 0, peak_y = 0;
 
-            for (u32 y = y_start; y < y_end; y++) {
+            for (u32 y = 0; y < cam_h; y++) {
                 const u8* row = imgbuf + y * cam_w;
-                for (u32 x = x_start; x < x_end; x++) {
-                    sum += row[x];
-                    count++;
+                for (u32 x = 0; x < cam_w; x++) {
+                    if (row[x] > max_val) {
+                        max_val = row[x];
+                        peak_x = x;
+                        peak_y = y;
+                    }
                 }
             }
 
-            u32 avg_brightness = (count > 0) ? (u32)(sum / count) : 0;
+            if (max_val > 155) {
+                u8 threshold = (max_val > 35) ? (max_val - 35) : 135;
+                int search_r = fast_mode ? 18 : 36;
 
-            // Порог срабатывания: от 130 (объект близко) до 255 (вплотную)
-            if (vib_enabled && avg_brightness > 130) {
-                object_near = true;
-                float intensity = (float)(avg_brightness - 130) / 125.0f;
-                if (intensity > 1.0f) intensity = 1.0f;
-                if (intensity < 0.15f) intensity = 0.15f;
+                int x0 = (int)peak_x - search_r;
+                int x1 = (int)peak_x + search_r;
+                int y0 = (int)peak_y - search_r;
+                int y1 = (int)peak_y + search_r;
 
-                vib_active.amp_low  = intensity;
-                vib_active.amp_high = intensity * 0.8f;
+                if (x0 < 0) x0 = 0;
+                if (y0 < 0) y0 = 0;
+                if (x1 >= (int)cam_w) x1 = (int)cam_w - 1;
+                if (y1 >= (int)cam_h) y1 = (int)cam_h - 1;
 
-                HidVibrationValue vals[2] = {vib_active, vib_active};
-                hidSendVibrationValues(vibration_devices[active_slot], vals, 2);
-            } else {
-                HidVibrationValue stop_pair[2] = {vib_stop, vib_stop};
-                hidSendVibrationValues(vibration_devices[active_slot], stop_pair, 2);
+                u64 sum_x = 0, sum_y = 0, sum_w = 0;
+                u32 cluster_pixels = 0;
+
+                for (int y = y0; y <= y1; y++) {
+                    const u8* row = imgbuf + y * cam_w;
+                    for (int x = x0; x <= x1; x++) {
+                        if (row[x] >= threshold) {
+                            u32 weight = (u32)(row[x] - threshold + 1);
+                            sum_x += (u64)x * weight;
+                            sum_y += (u64)y * weight;
+                            sum_w += weight;
+                            cluster_pixels++;
+                        }
+                    }
+                }
+
+                if (sum_w > 0 && cluster_pixels >= 4) {
+                    hand_detected = true;
+                    raw_norm_x = (float)sum_x / ((float)sum_w * (float)(cam_w - 1));
+                    raw_norm_y = (float)sum_y / ((float)sum_w * (float)(cam_h - 1));
+
+                    float target_x = (1.0f - raw_norm_x) * (float)(SCREEN_W - 1);
+                    float target_y = raw_norm_y * (float)(SCREEN_H - 1);
+
+                    smooth_x = smooth_x * 0.50f + target_x * 0.50f;
+                    smooth_y = smooth_y * 0.50f + target_y * 0.50f;
+                }
             }
         }
 
         u32 stride = 0;
         u32* framebuf = (u32*)framebufferBegin(&fb, &stride);
         if (framebuf) {
-            memset(framebuf, 0, stride * 720);
+            for (u32 y = 0; y < SCREEN_H; y++) {
+                u32* row = (u32*)((u8*)framebuf + y * stride);
+                for (u32 x = 0; x < SCREEN_W; x++) {
+                    row[x] = white_color;
+                }
+            }
+
+            const u32 pip_w = 240;
+            const u32 pip_h = 180;
+            const u32 pip_x = SCREEN_W - pip_w - 20;
+            const u32 pip_y = 20;
+
+            for (u32 y = pip_y - 3; y < pip_y + pip_h + 3; y++) {
+                u32* row = (u32*)((u8*)framebuf + y * stride);
+                for (u32 x = pip_x - 3; x < pip_x + pip_w + 3; x++) {
+                    row[x] = border_color;
+                }
+            }
 
             if (has_frame) {
-                const u32 offset_x = (1280 - 960) / 2;
+                u32 scale_x = pip_w / cam_w;
+                u32 scale_y = pip_h / cam_h;
                 for (u32 y = 0; y < cam_h; y++) {
                     const u8* src_row = imgbuf + y * cam_w;
                     for (u32 x = 0; x < cam_w; x++) {
-                        u8 gray = src_row[x];
-                        // Если объект близко, слегка подсвечиваем картинку красным оттенком
-                        u32 color = object_near
-                            ? RGBA8_MAXALPHA(gray, gray / 2, gray / 2)
-                            : RGBA8_MAXALPHA(gray, gray, gray);
-                        u32 dst_x = offset_x + x * scale;
-                        u32 dst_y = y * scale;
+                        u8 gray = src_row[(cam_w - 1) - x];
+                        u32 color = RGBA8_MAXALPHA(gray, gray, gray);
+                        for (u32 dy = 0; dy < scale_y; dy++) {
+                            u32* dst_row = (u32*)((u8*)framebuf + (pip_y + y * scale_y + dy) * stride);
+                            for (u32 dx = 0; dx < scale_x; dx++) {
+                                dst_row[pip_x + x * scale_x + dx] = color;
+                            }
+                        }
+                    }
+                }
 
-                        for (u32 dy = 0; dy < scale && (dst_y + dy) < 720; dy++) {
-                            u32* dst_row = (u32*)((u8*)framebuf + (dst_y + dy) * stride) + dst_x;
-                            for (u32 dx = 0; dx < scale && (dst_x + dx) < 1280; dx++) {
-                                dst_row[dx] = color;
+                if (hand_detected) {
+                    int dot_x = (int)(pip_x + (1.0f - raw_norm_x) * (pip_w - 1));
+                    int dot_y = (int)(pip_y + raw_norm_y * (pip_h - 1));
+                    for (int dy = -3; dy <= 3; dy++) {
+                        int py = dot_y + dy;
+                        if (py < (int)pip_y || py >= (int)(pip_y + pip_h)) continue;
+                        u32* row = (u32*)((u8*)framebuf + py * stride);
+                        for (int dx = -3; dx <= 3; dx++) {
+                            int px = dot_x + dx;
+                            if (px >= (int)pip_x && px < (int)(pip_x + pip_w)) {
+                                row[px] = RGBA8_MAXALPHA(0, 230, 60);
                             }
                         }
                     }
                 }
             }
+
+            int cur_x = (int)(smooth_x + 0.5f);
+            int cur_y = (int)(smooth_y + 0.5f);
+            u32 cross_color = hand_detected
+                ? RGBA8_MAXALPHA(0, 175, 60)
+                : RGBA8_MAXALPHA(160, 160, 160);
+            draw_crosshair(framebuf, stride, cur_x, cur_y, cross_color);
+
             framebufferEnd(&fb);
         }
     }
 
-    if (active_slot >= 0) {
-        HidVibrationValue stop_pair[2] = {vib_stop, vib_stop};
-        hidSendVibrationValues(vibration_devices[active_slot], stop_pair, 2);
-    }
     if (ir_started) {
         irsStopImageProcessor(irhandle);
     }
