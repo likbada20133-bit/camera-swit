@@ -1,9 +1,16 @@
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 #include <switch.h>
 
 #define SCREEN_W 1280
 #define SCREEN_H 720
+#define MAX_POINTS 256
+
+typedef struct {
+    float x;
+    float y;
+} Point2D;
 
 static Result start_ir_mode(IrsIrCameraHandle irhandle, IrsImageTransferProcessorFormat fmt, size_t tmem_size) {
     IrsImageTransferProcessorConfig config;
@@ -11,6 +18,18 @@ static Result start_ir_mode(IrsIrCameraHandle irhandle, IrsImageTransferProcesso
     irsGetDefaultImageTransferProcessorConfig(&config);
     config.format = fmt;
     return irsRunImageTransferProcessor(irhandle, &config, tmem_size);
+}
+
+// Формула гибкой дуги (сплайн Катмулла-Рома) через 4 точки P0, P1, P2, P3
+static float catmull_rom_1d(float p0, float p1, float p2, float p3, float t) {
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return 0.5f * (
+        (2.0f * p1) +
+        (-p0 + p2) * t +
+        (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2 +
+        (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3
+    );
 }
 
 static void draw_crosshair(u32* framebuf, u32 stride, int cx, int cy, u32 color) {
@@ -65,9 +84,16 @@ int main(int argc, char* argv[])
     u32 cam_w = 80;
     u32 cam_h = 60;
     bool ir_started = false;
+    u64 last_sampling_num = 0;
 
-    float smooth_x = SCREEN_W / 2.0f;
-    float smooth_y = SCREEN_H / 2.0f;
+    // Буфер очереди точек траектории для плавного скругления
+    Point2D path[MAX_POINTS];
+    int path_count = 0;
+    int seg_idx = 0;       // Текущий отрезок пути (между seg_idx и seg_idx + 1)
+    float seg_t = 0.0f;    // Прогресс внутри текущего отрезка (от 0.0 до 1.0)
+
+    float cur_x = SCREEN_W / 2.0f;
+    float cur_y = SCREEN_H / 2.0f;
     float raw_norm_x = 0.5f;
     float raw_norm_y = 0.5f;
     bool hand_detected = false;
@@ -121,13 +147,17 @@ int main(int argc, char* argv[])
 
 
                 bool has_frame = false;
+        bool is_new_frame = false;
         if (ir_started) {
             if (R_SUCCEEDED(irsGetImageTransferProcessorState(irhandle, imgbuf, frame_buf_size, &state))) {
                 has_frame = true;
+                if (state.sampling_number != last_sampling_num) {
+                    is_new_frame = true;
+                    last_sampling_num = state.sampling_number;
+                }
             }
         }
 
-        hand_detected = false;
         if (has_frame) {
             u8 max_val = 0;
             u32 peak_x = 0, peak_y = 0;
@@ -178,15 +208,99 @@ int main(int argc, char* argv[])
                     raw_norm_x = (float)sum_x / ((float)sum_w * (float)(cam_w - 1));
                     raw_norm_y = (float)sum_y / ((float)sum_w * (float)(cam_h - 1));
 
-                    float target_x = (1.0f - raw_norm_x) * (float)(SCREEN_W - 1);
-                    float target_y = raw_norm_y * (float)(SCREEN_H - 1);
+                    // Записываем точку в очередь пути только при приходе свежего кадра с камеры
+                    if (is_new_frame) {
+                        float new_x = (1.0f - raw_norm_x) * (float)(SCREEN_W - 1);
+                        float new_y = raw_norm_y * (float)(SCREEN_H - 1);
 
-                    smooth_x = smooth_x * 0.50f + target_x * 0.50f;
-                    smooth_y = smooth_y * 0.50f + target_y * 0.50f;
+                        // Если очередь переполнена — сдвигаем старые пройденные точки
+                        if (path_count >= MAX_POINTS) {
+                            int drop = MAX_POINTS / 2;
+                            if (seg_idx >= drop) {
+                                memmove(path, path + drop, (path_count - drop) * sizeof(Point2D));
+                                path_count -= drop;
+                                seg_idx -= drop;
+                            } else {
+                                path_count = 0;
+                                seg_idx = 0;
+                                seg_t = 0.0f;
+                            }
+                        }
+
+                        // Игнорируем микро-дрожание меньше 2 пикселей
+                        if (path_count == 0) {
+                            path[0].x = cur_x;
+                            path[0].y = cur_y;
+                            path[1].x = new_x;
+                            path[1].y = new_y;
+                            path_count = 2;
+                            seg_idx = 0;
+                            seg_t = 0.0f;
+                        } else {
+                            float dx = new_x - path[path_count - 1].x;
+                            float dy = new_y - path[path_count - 1].y;
+                            if (dx * dx + dy * dy > 4.0f) {
+                                path[path_count].x = new_x;
+                                path[path_count].y = new_y;
+                                path_count++;
+                            }
+                        }
+                    }
+                } else {
+                    hand_detected = false;
                 }
+            } else {
+                hand_detected = false;
             }
         }
 
+        // Плавный и размеренный проезд крестика по дуге на полных 60 FPS экрана
+        if (path_count >= 2 && seg_idx < path_count - 1) {
+            int i0 = (seg_idx > 0) ? (seg_idx - 1) : 0;
+            int i1 = seg_idx;
+            int i2 = seg_idx + 1;
+            int i3 = (seg_idx + 2 < path_count) ? (seg_idx + 2) : (path_count - 1);
+
+            Point2D p0 = path[i0];
+            Point2D p1 = path[i1];
+            Point2D p2 = path[i2];
+            Point2D p3 = path[i3];
+
+            // Вычисляем длину текущего сегмента, чтобы скорость была равномерной и плавной
+            float seg_dx = p2.x - p1.x;
+            float seg_dy = p2.y - p1.y;
+            float dist = sqrtf(seg_dx * seg_dx + seg_dy * seg_dy);
+
+            // Скорость движения ~7 пикселей за кадр (при 60 FPS это ровный плавный ход)
+            float step = (dist > 1.0f) ? (7.0f / dist) : 1.0f;
+            if (step > 0.35f) step = 0.35f; // Минимум 3 плавных шага на каждый отрезок
+
+            // Если в очереди накопилось много точек — чуть ускоряемся, чтобы не отставать слишком сильно
+            int backlog = (path_count - 1) - seg_idx;
+            if (backlog > 4) step *= 1.5f;
+
+            seg_t += step;
+            while (seg_t >= 1.0f && seg_idx < path_count - 1) {
+                seg_t -= 1.0f;
+                seg_idx++;
+            }
+
+            if (seg_idx >= path_count - 1) {
+                cur_x = path[path_count - 1].x;
+                cur_y = path[path_count - 1].y;
+                seg_t = 0.0f;
+            } else {
+                i0 = (seg_idx > 0) ? (seg_idx - 1) : 0;
+                i1 = seg_idx;
+                i2 = seg_idx + 1;
+                i3 = (seg_idx + 2 < path_count) ? (seg_idx + 2) : (path_count - 1);
+
+                cur_x = catmull_rom_1d(path[i0].x, path[i1].x, path[i2].x, path[i3].x, seg_t);
+                cur_y = catmull_rom_1d(path[i0].y, path[i1].y, path[i2].y, path[i3].y, seg_t);
+            }
+        }
+
+        // Отрисовка
         u32 stride = 0;
         u32* framebuf = (u32*)framebufferBegin(&fb, &stride);
         if (framebuf) {
@@ -243,12 +357,12 @@ int main(int argc, char* argv[])
                 }
             }
 
-            int cur_x = (int)(smooth_x + 0.5f);
-            int cur_y = (int)(smooth_y + 0.5f);
+            int draw_x = (int)(cur_x + 0.5f);
+            int draw_y = (int)(cur_y + 0.5f);
             u32 cross_color = hand_detected
                 ? RGBA8_MAXALPHA(0, 175, 60)
                 : RGBA8_MAXALPHA(160, 160, 160);
-            draw_crosshair(framebuf, stride, cur_x, cur_y, cross_color);
+            draw_crosshair(framebuf, stride, draw_x, draw_y, cross_color);
 
             framebufferEnd(&fb);
         }
