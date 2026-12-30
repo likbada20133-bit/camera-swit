@@ -254,9 +254,10 @@ int main(int argc, char* argv[])
     if (!imgbuf) return 0;
     memset(imgbuf, 0, tmem_size);
 
-    PadState pad;
-    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-    padInitializeDefault(&pad);
+    PadState pad1, pad2;
+    padConfigureInput(2, HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadJoyLeft | HidNpadStyleTag_NpadJoyRight);
+    padInitializeDefault(&pad1);
+    padInitialize(&pad2, HidNpadIdType_No2);
 
     Result rc_irs = irsInitialize();
 
@@ -270,7 +271,6 @@ int main(int argc, char* argv[])
     bool ir_started = false;
     u64 last_sampling_num = 0;
 
-    // Неизменённая идеальная чувствительность и мягкая физика крестика
     float cur_x = SCREEN_W / 2.0f;
     float cur_y = SCREEN_H / 2.0f;
     float vel_x = 0.0f;
@@ -285,7 +285,6 @@ int main(int argc, char* argv[])
     float raw_norm_y = 0.5f;
     bool hand_detected = false;
 
-    // Состояние шахматной партии
     int board[8][8];
     bool valid_moves[8][8];
     init_chess_board(board);
@@ -313,14 +312,15 @@ int main(int argc, char* argv[])
 
     while (appletMainLoop())
     {
-        padUpdate(&pad);
-        u64 kDown = padGetButtonsDown(&pad);
+        padUpdate(&pad1);
+        padUpdate(&pad2);
+        u64 kDown = padGetButtonsDown(&pad1) | padGetButtonsDown(&pad2);
 
-        if (kDown & HidNpadButton_Plus)
+        if (kDown & (HidNpadButton_Plus | HidNpadButton_Minus))
             break;
 
-        // Новая партия по кнопке Y
-        if (kDown & HidNpadButton_Y) {
+        // Новая партия по кнопке Y (или Влево на синем джойконе)
+        if (kDown & (HidNpadButton_Y | HidNpadButton_Left)) {
             init_chess_board(board);
             memset(valid_moves, 0, sizeof(valid_moves));
             turn = 1;
@@ -328,8 +328,8 @@ int main(int argc, char* argv[])
             sel_c = -1;
         }
 
-        // Отмена выбора фигуры по кнопке B
-        if (kDown & HidNpadButton_B) {
+        // Отмена выбора фигуры по кнопке B (или Вправо на синем джойконе)
+        if (kDown & (HidNpadButton_B | HidNpadButton_Right)) {
             sel_r = -1;
             sel_c = -1;
             memset(valid_moves, 0, sizeof(valid_moves));
@@ -467,7 +467,6 @@ int main(int argc, char* argv[])
         int draw_x = (int)(cur_x + 0.5f);
         int draw_y = (int)(cur_y + 0.5f);
 
-        // Определяем клетку доски под крестиком
         int hover_c = -1, hover_r = -1;
         if (draw_x >= BOARD_X && draw_x < BOARD_X + BOARD_SIZE &&
             draw_y >= BOARD_Y && draw_y < BOARD_Y + BOARD_SIZE) {
@@ -475,30 +474,29 @@ int main(int argc, char* argv[])
             hover_r = (draw_y - BOARD_Y) / CELL_SIZE;
         }
 
-        // Нажатие A — выбрать свою фигуру или поставить её на допустимую клетку
-        if ((kDown & HidNpadButton_A) && hover_r >= 0 && hover_c >= 0) {
+        // Кнопка ВВЕРХ на синем Joy-Con — выделить фигуру под крестиком
+        if ((kDown & HidNpadButton_Up) && hover_r >= 0 && hover_c >= 0) {
             int clicked_piece = board[hover_r][hover_c];
             bool is_own_piece = (turn == 1 && clicked_piece > 0) || (turn == -1 && clicked_piece < 0);
 
+            if (is_own_piece) {
+                sel_r = hover_r;
+                sel_c = hover_c;
+                compute_valid_moves(board, sel_r, sel_c, valid_moves);
+            }
+        }
+
+        // Кнопка ВНИЗ на синем Joy-Con — поставить выделенную фигуру на клетку под крестиком
+        if ((kDown & HidNpadButton_Down) && hover_r >= 0 && hover_c >= 0) {
             if (sel_r >= 0 && valid_moves[hover_r][hover_c]) {
-                // Делаем ход
                 int moving = board[sel_r][sel_c];
                 board[hover_r][hover_c] = moving;
                 board[sel_r][sel_c] = 0;
 
-                // Авто-превращение пешки в ферзя на последней горизонтали
                 if (moving == PIECE_PAWN && hover_r == 0) board[hover_r][hover_c] = PIECE_QUEEN;
                 if (moving == -PIECE_PAWN && hover_r == 7) board[hover_r][hover_c] = -PIECE_QUEEN;
 
                 turn = -turn;
-                sel_r = -1;
-                sel_c = -1;
-                memset(valid_moves, 0, sizeof(valid_moves));
-            } else if (is_own_piece) {
-                sel_r = hover_r;
-                sel_c = hover_c;
-                compute_valid_moves(board, sel_r, sel_c, valid_moves);
-            } else {
                 sel_r = -1;
                 sel_c = -1;
                 memset(valid_moves, 0, sizeof(valid_moves));
@@ -507,11 +505,9 @@ int main(int argc, char* argv[])
 
         bool in_check = is_king_in_check(board, turn);
 
-        // Отрисовка
         u32 stride = 0;
         u32* framebuf = (u32*)framebufferBegin(&fb, &stride);
         if (framebuf) {
-            // 1. Тёмный фон по бокам
             for (u32 y = 0; y < SCREEN_H; y++) {
                 u32* row = (u32*)((u8*)framebuf + y * stride);
                 for (u32 x = 0; x < SCREEN_W; x++) {
@@ -519,7 +515,6 @@ int main(int argc, char* argv[])
                 }
             }
 
-            // 2. Индикатор хода слева (квадрат цвета игрока; красная рамка = ШАХ!)
             u32 turn_col = (turn == 1) ? RGBA8_MAXALPHA(245, 245, 240) : RGBA8_MAXALPHA(25, 25, 30);
             u32 turn_rim = in_check    ? RGBA8_MAXALPHA(240, 45, 45)   : RGBA8_MAXALPHA(130, 135, 150);
             for (int y = 40; y < 140; y++) {
@@ -530,7 +525,6 @@ int main(int argc, char* argv[])
                 }
             }
 
-            // 3. Шахматная доска 8x8 и фигуры
             for (int r = 0; r < 8; r++) {
                 for (int c = 0; c < 8; c++) {
                     int cx = BOARD_X + c * CELL_SIZE;
@@ -552,7 +546,6 @@ int main(int argc, char* argv[])
 
                     draw_piece(framebuf, stride, cx, cy, board[r][c]);
 
-                    // Зелёная точка на доступных для хода клетках
                     if (valid_moves[r][c]) {
                         int mid_x = cx + CELL_SIZE / 2;
                         int mid_y = cy + CELL_SIZE / 2;
@@ -568,7 +561,6 @@ int main(int argc, char* argv[])
                 }
             }
 
-            // 4. Мини-окно ИК-камеры в правом верхнем углу
             const u32 pip_w = 240;
             const u32 pip_h = 180;
             const u32 pip_x = SCREEN_W - pip_w - 20;
@@ -615,7 +607,6 @@ int main(int argc, char* argv[])
                 }
             }
 
-            // 5. Воздушный крестик-прицел (жёлтый, когда фигура взята в руку)
             u32 cross_color;
             if (sel_r >= 0) {
                 cross_color = RGBA8_MAXALPHA(255, 220, 40);
