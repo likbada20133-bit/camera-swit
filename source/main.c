@@ -38,15 +38,14 @@ int main(int argc, char* argv[])
     IrsImageTransferProcessorState state;
     memset(&state, 0, sizeof(state));
 
-    // По умолчанию 160x120 (масштаб x6 -> 960x720) для чётких тонких границ
     bool hi_res = true;
     u32 cam_w = 160;
     u32 cam_h = 120;
     u32 scale = 6;
     bool ir_started = false;
 
-    // Минимальный порог яркости для самых близких объектов (можно менять кнопками X / Y)
-    int min_near_threshold = 165;
+    // Сниженный порог (75 из 255), чтобы захватывать и более серые зоны объектов
+    int gray_threshold = 75;
 
     NWindow* win = nwindowGetDefault();
     Framebuffer fb;
@@ -68,16 +67,16 @@ int main(int argc, char* argv[])
         if (kDown & HidNpadButton_Plus)
             break;
 
-        // Кнопка X — обводить только то, что совсем вплотную (повысить порог)
+        // Кнопка X — отсекать серые тени (выделять только более светлые/близкие зоны)
         if (kDown & HidNpadButton_X) {
-            min_near_threshold += 15;
-            if (min_near_threshold > 240) min_near_threshold = 240;
+            gray_threshold += 10;
+            if (gray_threshold > 230) gray_threshold = 230;
         }
 
-        // Кнопка Y — захватывать объекты чуть дальше (понизить порог)
+        // Кнопка Y — захватывать ещё более тёмно-серые участки и дальние края
         if (kDown & HidNpadButton_Y) {
-            min_near_threshold -= 15;
-            if (min_near_threshold < 90) min_near_threshold = 90;
+            gray_threshold -= 10;
+            if (gray_threshold < 30) gray_threshold = 30;
         }
 
         if (R_SUCCEEDED(rc_irs) && !ir_started) {
@@ -91,6 +90,7 @@ int main(int argc, char* argv[])
                 }
             }
         }
+
 
 
                 // Кнопка A — переключение разрешения (160x120 чёткие границы <-> 80x60 быстрый FPS)
@@ -122,24 +122,13 @@ int main(int argc, char* argv[])
 
         if (has_frame) {
             u32 total_pixels = cam_w * cam_h;
-            u8 max_val = 0;
-            for (u32 i = 0; i < total_pixels; i++) {
-                if (imgbuf[i] > max_val) max_val = imgbuf[i];
-            }
 
-            // Адаптивный порог самых близких объектов: берём пик яркости - 40, но не ниже min_near_threshold
-            int adaptive_thresh = (int)max_val - 40;
-            if (adaptive_thresh < min_near_threshold) {
-                adaptive_thresh = min_near_threshold;
-            }
-
-            // Шаг 1: помечаем в маске только самые близкие (яркие) пиксели
+            // Помечаем в маске все пиксели ярче gray_threshold (включая серые зоны, без обрезки по пику)
             for (u32 i = 0; i < total_pixels; i++) {
-                near_mask[i] = (imgbuf[i] >= (u8)adaptive_thresh) ? 1 : 0;
+                near_mask[i] = (imgbuf[i] >= (u8)gray_threshold) ? 1 : 0;
             }
         }
 
-        // Вывод на большой экран 960x720 по центру с красной обводкой границ близких объектов
         u32 stride = 0;
         u32* framebuf = (u32*)framebufferBegin(&fb, &stride);
         if (framebuf) {
@@ -153,13 +142,10 @@ int main(int argc, char* argv[])
                     const u8* mask_row = near_mask + y * cam_w;
 
                     for (u32 x = 0; x < cam_w; x++) {
-                        // Зеркалим по горизонтали
                         u32 sx = (cam_w - 1) - x;
                         u8 gray = src_row[sx];
                         bool is_edge = false;
 
-                        // Шаг 2: если пиксель принадлежит близкому объекту, проверяем его 4 соседей.
-                        // Если хотя бы один сосед снаружи (0) — значит это граница объекта!
                         if (mask_row[sx]) {
                             bool left_out   = (sx == 0) || (mask_row[sx - 1] == 0);
                             bool right_out  = (sx + 1 >= cam_w) || (mask_row[sx + 1] == 0);
@@ -171,7 +157,6 @@ int main(int argc, char* argv[])
                             }
                         }
 
-                        // Красим в красный ТОЛЬКО контур (границу), а сам объект остаётся серым
                         u32 color = is_edge ? red_outline : RGBA8_MAXALPHA(gray, gray, gray);
 
                         u32 dst_x = offset_x + x * scale;
@@ -202,3 +187,4 @@ int main(int argc, char* argv[])
     free(near_mask);
     return 0;
 }
+
