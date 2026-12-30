@@ -13,91 +13,20 @@ static Result start_ir_mode(IrsIrCameraHandle irhandle, IrsImageTransferProcesso
     return irsRunImageTransferProcessor(irhandle, &config, tmem_size);
 }
 
-static void clear_canvas(u32* canvas) {
-    u32 white = RGBA8_MAXALPHA(255, 255, 255);
-    for (u32 i = 0; i < SCREEN_W * SCREEN_H; i++) {
-        canvas[i] = white;
-    }
-}
-
-static void draw_brush(u32* canvas, int cx, int cy, int radius, u32 color) {
-    for (int dy = -radius; dy <= radius; dy++) {
-        int py = cy + dy;
-        if (py < 0 || py >= SCREEN_H) continue;
-        for (int dx = -radius; dx <= radius; dx++) {
-            if (dx * dx + dy * dy > radius * radius) continue;
-            int px = cx + dx;
-            if (px < 0 || px >= SCREEN_W) continue;
-            canvas[py * SCREEN_W + px] = color;
-        }
-    }
-}
-
-static void draw_line(u32* canvas, int x0, int y0, int x1, int y1, int radius, u32 color) {
-    int dx = abs(x1 - x0);
-    int sx = (x0 < x1) ? 1 : -1;
-    int dy = -abs(y1 - y0);
-    int sy = (y0 < y1) ? 1 : -1;
-    int err = dx + dy;
-
-    while (1) {
-        draw_brush(canvas, x0, y0, radius, color);
-        if (x0 == x1 && y0 == y1) break;
-        int e2 = 2 * err;
-        if (e2 >= dy) {
-            err += dy;
-            x0 += sx;
-        }
-        if (e2 <= dx) {
-            err += dx;
-            y0 += sy;
-        }
-    }
-}
-
-static void draw_crosshair(u32* framebuf, u32 stride, int cx, int cy, u32 color) {
-    const int size = 18;
-    const int thick = 2;
-
-    for (int dy = -thick; dy <= thick; dy++) {
-        int py = cy + dy;
-        if (py < 0 || py >= SCREEN_H) continue;
-        u32* row = (u32*)((u8*)framebuf + py * stride);
-        for (int dx = -size; dx <= size; dx++) {
-            int px = cx + dx;
-            if (px >= 0 && px < SCREEN_W) {
-                row[px] = color;
-            }
-        }
-    }
-
-    for (int dy = -size; dy <= size; dy++) {
-        int py = cy + dy;
-        if (py < 0 || py >= SCREEN_H) continue;
-        u32* row = (u32*)((u8*)framebuf + py * stride);
-        for (int dx = -thick; dx <= thick; dx++) {
-            int px = cx + dx;
-            if (px >= 0 && px < SCREEN_W) {
-                row[px] = color;
-            }
-        }
-    }
-}
-
 int main(int argc, char* argv[])
 {
     const size_t tmem_size = 0x13000;
     const size_t frame_buf_size = 320 * 240;
 
     u8* imgbuf = (u8*)aligned_alloc(0x1000, tmem_size);
-    u32* canvas = (u32*)malloc(SCREEN_W * SCREEN_H * sizeof(u32));
-    if (!imgbuf || !canvas) {
+    u8* near_mask = (u8*)malloc(320 * 240);
+    if (!imgbuf || !near_mask) {
         if (imgbuf) free(imgbuf);
-        if (canvas) free(canvas);
+        if (near_mask) free(near_mask);
         return 0;
     }
     memset(imgbuf, 0, tmem_size);
-    clear_canvas(canvas);
+    memset(near_mask, 0, 320 * 240);
 
     PadState pad;
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
@@ -109,42 +38,27 @@ int main(int argc, char* argv[])
     IrsImageTransferProcessorState state;
     memset(&state, 0, sizeof(state));
 
-    bool fast_mode = true;
-    u32 cam_w = 80;
-    u32 cam_h = 60;
+    // По умолчанию 160x120 (масштаб x6 -> 960x720) для чётких тонких границ
+    bool hi_res = true;
+    u32 cam_w = 160;
+    u32 cam_h = 120;
+    u32 scale = 6;
     bool ir_started = false;
-    u64 last_sampling_num = 0;
 
-    float cur_x = SCREEN_W / 2.0f;
-    float cur_y = SCREEN_H / 2.0f;
-    float vel_x = 0.0f;
-    float vel_y = 0.0f;
-    float target_x = SCREEN_W / 2.0f;
-    float target_y = SCREEN_H / 2.0f;
-    float filtered_x = SCREEN_W / 2.0f;
-    float filtered_y = SCREEN_H / 2.0f;
-    bool has_filtered = false;
-
-    float raw_norm_x = 0.5f;
-    float raw_norm_y = 0.5f;
-    bool hand_detected = false;
-
-    bool draw_mode = false;
-    int prev_draw_x = -1;
-    int prev_draw_y = -1;
+    // Минимальный порог яркости для самых близких объектов (можно менять кнопками X / Y)
+    int min_near_threshold = 165;
 
     NWindow* win = nwindowGetDefault();
     Framebuffer fb;
     if (R_FAILED(framebufferCreate(&fb, win, SCREEN_W, SCREEN_H, PIXEL_FORMAT_RGBA_8888, 2))) {
         if (R_SUCCEEDED(rc_irs)) irsExit();
         free(imgbuf);
-        free(canvas);
+        free(near_mask);
         return 0;
     }
     framebufferMakeLinear(&fb);
 
-    const u32 border_color = RGBA8_MAXALPHA(50, 50, 50);
-    const u32 ink_color    = RGBA8_MAXALPHA(20, 20, 20);
+    const u32 red_outline = RGBA8_MAXALPHA(255, 35, 35);
 
     while (appletMainLoop())
     {
@@ -154,23 +68,23 @@ int main(int argc, char* argv[])
         if (kDown & HidNpadButton_Plus)
             break;
 
-        if (kDown & HidNpadButton_A) {
-            draw_mode = !draw_mode;
-            prev_draw_x = -1;
-            prev_draw_y = -1;
+        // Кнопка X — обводить только то, что совсем вплотную (повысить порог)
+        if (kDown & HidNpadButton_X) {
+            min_near_threshold += 15;
+            if (min_near_threshold > 240) min_near_threshold = 240;
         }
 
+        // Кнопка Y — захватывать объекты чуть дальше (понизить порог)
         if (kDown & HidNpadButton_Y) {
-            clear_canvas(canvas);
-            prev_draw_x = -1;
-            prev_draw_y = -1;
+            min_near_threshold -= 15;
+            if (min_near_threshold < 90) min_near_threshold = 90;
         }
 
         if (R_SUCCEEDED(rc_irs) && !ir_started) {
             for (int i = 0; i < 8; i++) {
                 HidNpadIdType id = (HidNpadIdType)(HidNpadIdType_No1 + i);
                 if (R_SUCCEEDED(irsGetIrCameraHandle(&irhandle, id))) {
-                    if (R_SUCCEEDED(start_ir_mode(irhandle, IrsImageTransferProcessorFormat_80x60, tmem_size))) {
+                    if (R_SUCCEEDED(start_ir_mode(irhandle, IrsImageTransferProcessorFormat_160x120, tmem_size))) {
                         ir_started = true;
                         break;
                     }
@@ -178,218 +92,100 @@ int main(int argc, char* argv[])
             }
         }
 
-        if (ir_started && (kDown & HidNpadButton_X)) {
+
+                // Кнопка A — переключение разрешения (160x120 чёткие границы <-> 80x60 быстрый FPS)
+        if (ir_started && (kDown & HidNpadButton_A)) {
             irsStopImageProcessor(irhandle);
             ir_started = false;
-            fast_mode = !fast_mode;
-            cam_w = fast_mode ? 80 : 160;
-            cam_h = fast_mode ? 60 : 120;
-            memset(imgbuf, 0, tmem_size);
-            IrsImageTransferProcessorFormat fmt = fast_mode
-                ? IrsImageTransferProcessorFormat_80x60
-                : IrsImageTransferProcessorFormat_160x120;
-            if (R_SUCCEEDED(start_ir_mode(irhandle, fmt, tmem_size))) {
-                ir_started = true;
+            hi_res = !hi_res;
+
+            if (hi_res) {
+                cam_w = 160; cam_h = 120; scale = 6;
+                if (R_SUCCEEDED(start_ir_mode(irhandle, IrsImageTransferProcessorFormat_160x120, tmem_size))) {
+                    ir_started = true;
+                }
+            } else {
+                cam_w = 80; cam_h = 60; scale = 12;
+                if (R_SUCCEEDED(start_ir_mode(irhandle, IrsImageTransferProcessorFormat_80x60, tmem_size))) {
+                    ir_started = true;
+                }
             }
+            memset(imgbuf, 0, tmem_size);
         }
 
-
-                bool has_frame = false;
-        bool is_new_frame = false;
+        bool has_frame = false;
         if (ir_started) {
             if (R_SUCCEEDED(irsGetImageTransferProcessorState(irhandle, imgbuf, frame_buf_size, &state))) {
                 has_frame = true;
-                if (state.sampling_number != last_sampling_num) {
-                    is_new_frame = true;
-                    last_sampling_num = state.sampling_number;
-                }
             }
         }
-
-        bool fist_detected = false;
 
         if (has_frame) {
-            u8 max_val = 0;
-            u32 peak_x = 0, peak_y = 0;
-            u32 total_bright = 0;
             u32 total_pixels = cam_w * cam_h;
-
-            for (u32 y = 0; y < cam_h; y++) {
-                const u8* row = imgbuf + y * cam_w;
-                for (u32 x = 0; x < cam_w; x++) {
-                    if (row[x] > 165) {
-                        total_bright++;
-                    }
-                    if (row[x] > max_val) {
-                        max_val = row[x];
-                        peak_x = x;
-                        peak_y = y;
-                    }
-                }
+            u8 max_val = 0;
+            for (u32 i = 0; i < total_pixels; i++) {
+                if (imgbuf[i] > max_val) max_val = imgbuf[i];
             }
 
-            // Проверка на сжатый кулак: большое белое пятно (> 35% всего кадра)
-            if (total_bright > (total_pixels * 35) / 100) {
-                fist_detected = true;
-                hand_detected = false;
-                clear_canvas(canvas);
-                draw_mode = false;
-                prev_draw_x = -1;
-                prev_draw_y = -1;
-            } else if (max_val > 155) {
-                u8 threshold = (max_val > 35) ? (max_val - 35) : 135;
-                int search_r = fast_mode ? 18 : 36;
+            // Адаптивный порог самых близких объектов: берём пик яркости - 40, но не ниже min_near_threshold
+            int adaptive_thresh = (int)max_val - 40;
+            if (adaptive_thresh < min_near_threshold) {
+                adaptive_thresh = min_near_threshold;
+            }
 
-                int x0 = (int)peak_x - search_r;
-                int x1 = (int)peak_x + search_r;
-                int y0 = (int)peak_y - search_r;
-                int y1 = (int)peak_y + search_r;
-
-                if (x0 < 0) x0 = 0;
-                if (y0 < 0) y0 = 0;
-                if (x1 >= (int)cam_w) x1 = (int)cam_w - 1;
-                if (y1 >= (int)cam_h) y1 = (int)cam_h - 1;
-
-                u64 sum_x = 0, sum_y = 0, sum_w = 0;
-                u32 cluster_pixels = 0;
-
-                for (int y = y0; y <= y1; y++) {
-                    const u8* row = imgbuf + y * cam_w;
-                    for (int x = x0; x <= x1; x++) {
-                        if (row[x] >= threshold) {
-                            u32 weight = (u32)(row[x] - threshold + 1);
-                            sum_x += (u64)x * weight;
-                            sum_y += (u64)y * weight;
-                            sum_w += weight;
-                            cluster_pixels++;
-                        }
-                    }
-                }
-
-                if (sum_w > 0 && cluster_pixels >= 4) {
-                    hand_detected = true;
-                    raw_norm_x = (float)sum_x / ((float)sum_w * (float)(cam_w - 1));
-                    raw_norm_y = (float)sum_y / ((float)sum_w * (float)(cam_h - 1));
-
-                    if (is_new_frame) {
-                        float raw_screen_x = (1.0f - raw_norm_x) * (float)(SCREEN_W - 1);
-                        float raw_screen_y = raw_norm_y * (float)(SCREEN_H - 1);
-
-                        if (!has_filtered) {
-                            filtered_x = raw_screen_x;
-                            filtered_y = raw_screen_y;
-                            has_filtered = true;
-                        } else {
-                            filtered_x = filtered_x * 0.55f + raw_screen_x * 0.45f;
-                            filtered_y = filtered_y * 0.55f + raw_screen_y * 0.45f;
-                        }
-
-                        float dx = filtered_x - target_x;
-                        float dy = filtered_y - target_y;
-                        if (dx * dx + dy * dy > 196.0f) {
-                            target_x = filtered_x;
-                            target_y = filtered_y;
-                        }
-                    }
-                } else {
-                    hand_detected = false;
-                }
-            } else {
-                hand_detected = false;
+            // Шаг 1: помечаем в маске только самые близкие (яркие) пиксели
+            for (u32 i = 0; i < total_pixels; i++) {
+                near_mask[i] = (imgbuf[i] >= (u8)adaptive_thresh) ? 1 : 0;
             }
         }
 
-        const float stiffness = 0.08f;
-        const float damping   = 0.56f;
-
-        float ax = (target_x - cur_x) * stiffness;
-        float ay = (target_y - cur_y) * stiffness;
-
-        vel_x = (vel_x + ax) * damping;
-        vel_y = (vel_y + ay) * damping;
-
-        cur_x += vel_x;
-        cur_y += vel_y;
-
-        int draw_x = (int)(cur_x + 0.5f);
-        int draw_y = (int)(cur_y + 0.5f);
-
-        if (draw_mode && !fist_detected) {
-            if (prev_draw_x >= 0 && prev_draw_y >= 0) {
-                draw_line(canvas, prev_draw_x, prev_draw_y, draw_x, draw_y, 3, ink_color);
-            } else {
-                draw_brush(canvas, draw_x, draw_y, 3, ink_color);
-            }
-            prev_draw_x = draw_x;
-            prev_draw_y = draw_y;
-        } else {
-            prev_draw_x = -1;
-            prev_draw_y = -1;
-        }
-
+        // Вывод на большой экран 960x720 по центру с красной обводкой границ близких объектов
         u32 stride = 0;
         u32* framebuf = (u32*)framebufferBegin(&fb, &stride);
         if (framebuf) {
-            for (u32 y = 0; y < SCREEN_H; y++) {
-                u32* dst_row = (u32*)((u8*)framebuf + y * stride);
-                memcpy(dst_row, canvas + y * SCREEN_W, SCREEN_W * sizeof(u32));
-            }
+            memset(framebuf, 0, stride * SCREEN_H);
 
-            const u32 pip_w = 240;
-            const u32 pip_h = 180;
-            const u32 pip_x = SCREEN_W - pip_w - 20;
-            const u32 pip_y = 20;
-
-            for (u32 y = pip_y - 3; y < pip_y + pip_h + 3; y++) {
-                u32* row = (u32*)((u8*)framebuf + y * stride);
-                for (u32 x = pip_x - 3; x < pip_x + pip_w + 3; x++) {
-                    row[x] = border_color;
-                }
-            }
+            const u32 offset_x = (SCREEN_W - 960) / 2;
 
             if (has_frame) {
-                u32 scale_x = pip_w / cam_w;
-                u32 scale_y = pip_h / cam_h;
                 for (u32 y = 0; y < cam_h; y++) {
-                    const u8* src_row = imgbuf + y * cam_w;
+                    const u8* src_row  = imgbuf + y * cam_w;
+                    const u8* mask_row = near_mask + y * cam_w;
+
                     for (u32 x = 0; x < cam_w; x++) {
-                        u8 gray = src_row[(cam_w - 1) - x];
-                        u32 color = RGBA8_MAXALPHA(gray, gray, gray);
-                        for (u32 dy = 0; dy < scale_y; dy++) {
-                            u32* dst_row = (u32*)((u8*)framebuf + (pip_y + y * scale_y + dy) * stride);
-                            for (u32 dx = 0; dx < scale_x; dx++) {
-                                dst_row[pip_x + x * scale_x + dx] = color;
+                        // Зеркалим по горизонтали
+                        u32 sx = (cam_w - 1) - x;
+                        u8 gray = src_row[sx];
+                        bool is_edge = false;
+
+                        // Шаг 2: если пиксель принадлежит близкому объекту, проверяем его 4 соседей.
+                        // Если хотя бы один сосед снаружи (0) — значит это граница объекта!
+                        if (mask_row[sx]) {
+                            bool left_out   = (sx == 0) || (mask_row[sx - 1] == 0);
+                            bool right_out  = (sx + 1 >= cam_w) || (mask_row[sx + 1] == 0);
+                            bool top_out    = (y == 0) || (near_mask[(y - 1) * cam_w + sx] == 0);
+                            bool bottom_out = (y + 1 >= cam_h) || (near_mask[(y + 1) * cam_w + sx] == 0);
+
+                            if (left_out || right_out || top_out || bottom_out) {
+                                is_edge = true;
                             }
                         }
-                    }
-                }
 
-                if (hand_detected) {
-                    int dot_x = (int)(pip_x + (1.0f - raw_norm_x) * (pip_w - 1));
-                    int dot_y = (int)(pip_y + raw_norm_y * (pip_h - 1));
-                    for (int dy = -3; dy <= 3; dy++) {
-                        int py = dot_y + dy;
-                        if (py < (int)pip_y || py >= (int)(pip_y + pip_h)) continue;
-                        u32* row = (u32*)((u8*)framebuf + py * stride);
-                        for (int dx = -3; dx <= 3; dx++) {
-                            int px = dot_x + dx;
-                            if (px >= (int)pip_x && px < (int)(pip_x + pip_w)) {
-                                row[px] = RGBA8_MAXALPHA(0, 230, 60);
+                        // Красим в красный ТОЛЬКО контур (границу), а сам объект остаётся серым
+                        u32 color = is_edge ? red_outline : RGBA8_MAXALPHA(gray, gray, gray);
+
+                        u32 dst_x = offset_x + x * scale;
+                        u32 dst_y = y * scale;
+
+                        for (u32 dy = 0; dy < scale && (dst_y + dy) < SCREEN_H; dy++) {
+                            u32* dst_row = (u32*)((u8*)framebuf + (dst_y + dy) * stride) + dst_x;
+                            for (u32 dx = 0; dx < scale && (dst_x + dx) < SCREEN_W; dx++) {
+                                dst_row[dx] = color;
                             }
                         }
                     }
                 }
             }
-
-            u32 cross_color;
-            if (draw_mode) {
-                cross_color = RGBA8_MAXALPHA(230, 40, 40);
-            } else if (hand_detected) {
-                cross_color = RGBA8_MAXALPHA(0, 175, 60);
-            } else {
-                cross_color = RGBA8_MAXALPHA(160, 160, 160);
-            }
-            draw_crosshair(framebuf, stride, draw_x, draw_y, cross_color);
 
             framebufferEnd(&fb);
         }
@@ -403,6 +199,6 @@ int main(int argc, char* argv[])
     }
     framebufferClose(&fb);
     free(imgbuf);
-    free(canvas);
+    free(near_mask);
     return 0;
 }
